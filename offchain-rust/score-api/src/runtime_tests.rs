@@ -319,12 +319,13 @@ fn fixture() -> (
         rpc: HttpRpc::new("http://127.0.0.1:1", None, 100).unwrap(),
     };
     let checkpoint = UserCheckpoint {
-        schema_version: 3,
+        schema_version: 4,
         chain_id: "1".into(),
         registry: registry.to_string(),
         account: account.to_string(),
         tokens: vec![],
         visible_tokens: vec![],
+        window_events: vec![],
     };
     let snapshot: CachedInsuranceScoreSnapshot = serde_json::from_value(serde_json::json!({
         "snapshotVersion": usd8_score_api::SCORE_SNAPSHOT_VERSION, "network": "test", "chainId": "1", "registry": registry.to_string(), "account": account.to_string(),

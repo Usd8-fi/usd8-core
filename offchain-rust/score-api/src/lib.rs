@@ -17,8 +17,10 @@ use usd8_settlement::config::LOG_RESULT_CAP;
 use usd8_settlement::rpc::{LogMetrics, Rpc};
 use usd8_settlement::score::score_cutoff_block;
 
-const CHECKPOINT_SCHEMA_VERSION: u32 = 3;
-pub const SCORE_SNAPSHOT_VERSION: u32 = 3;
+// 4: checkpoints carry the balance changes inside the holding window and
+// snapshots carry the maturing schedule derived from them.
+const CHECKPOINT_SCHEMA_VERSION: u32 = 4;
+pub const SCORE_SNAPSHOT_VERSION: u32 = 4;
 const MAX_PARALLEL_TOKEN_REPLAYS: usize = 4;
 // Score-only performance bound. Settlement continues to pass the committed
 // MAX_LOG_RANGE (1,000); all generic reader result and bisection bounds remain.
@@ -68,6 +70,29 @@ pub struct UserCheckpoint {
     pub tokens: Vec<TokenCheckpoint>,
     #[serde(default)]
     pub visible_tokens: Vec<TokenCheckpoint>,
+    /// Balance after each block with a transfer, for blocks inside the holding
+    /// window (matured cutoff, reference]. Carried between incremental updates
+    /// so the maturing schedule never needs a second log scan.
+    #[serde(default)]
+    pub window_events: Vec<WindowBalanceEvent>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WindowBalanceEvent {
+    pub token: String,
+    pub block: String,
+    pub balance: String,
+}
+
+/// From `from_block` on, the matured (available) score grows by
+/// `score_per_second` once the holding cutoff passes that block. The first point
+/// is the score cutoff itself; the last rate continues past the reference block.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaturingRatePoint {
+    pub from_block: String,
+    pub score_per_second: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -103,6 +128,10 @@ pub struct CachedInsuranceScoreSnapshot {
     pub gross_score_per_second: String,
     #[serde(default)]
     pub maturing_score_per_second: String,
+    /// Rate changes of the matured score while the holding cutoff moves from the
+    /// score cutoff to the reference block (balance or Registry rate changes).
+    #[serde(default)]
+    pub maturing_schedule: Vec<MaturingRatePoint>,
     #[serde(default)]
     pub token_scores: Vec<TokenScoreSnapshot>,
     pub scored_tokens: Vec<String>,
@@ -492,6 +521,136 @@ fn validate_user_checkpoint(
     Ok(())
 }
 
+/// Balance after each block containing a transfer of `account`, replayed from
+/// `start` (the balance before the first transfer). Self-transfers change nothing.
+pub fn balance_events(
+    start: &BigUint,
+    account: Address,
+    transfers: &[TokenTransfer],
+) -> Result<Vec<(u64, BigUint)>, IncrementalScoreError> {
+    let mut balance = start.clone();
+    let mut events: Vec<(u64, BigUint)> = Vec::new();
+    for transfer in transfers {
+        let inflow = if transfer.to == account {
+            transfer.value.clone()
+        } else {
+            BigUint::zero()
+        };
+        let outflow = if transfer.from == account {
+            transfer.value.clone()
+        } else {
+            BigUint::zero()
+        };
+        if inflow.is_zero() && outflow.is_zero() {
+            continue;
+        }
+        balance += inflow;
+        if outflow > balance {
+            return Err(IncrementalScoreError::Malformed("windowBalance"));
+        }
+        balance -= outflow;
+        match events.last_mut() {
+            Some((block, value)) if *block == transfer.block_number => *value = balance.clone(),
+            _ => events.push((transfer.block_number, balance.clone())),
+        }
+    }
+    Ok(events)
+}
+
+fn rate_at(scored: &ScoredToken, block: u64) -> BigUint {
+    scored
+        .rates
+        .iter()
+        .rev()
+        .find(|point| point.from_block <= block)
+        .map_or_else(BigUint::zero, |point| point.rate.clone())
+}
+
+/// Matured-score rate at the cutoff and at every balance or rate change inside
+/// the holding window (cutoff, reference]. Same per-token rounding as
+/// `live_score_per_second`, so the first point equals `maturingScorePerSecond`
+/// and the last equals `grossScorePerSecond`.
+pub fn maturing_schedule(
+    scored_tokens: &[ScoredToken],
+    matured_tokens: &[TokenCheckpoint],
+    events: &[WindowBalanceEvent],
+    cutoff: u64,
+    reference: u64,
+) -> Result<Vec<MaturingRatePoint>, IncrementalScoreError> {
+    let mut parsed = Vec::with_capacity(events.len());
+    for event in events {
+        parsed.push((
+            event.token.as_str(),
+            decimal_u64(&event.block, "windowEvent.block")?,
+            decimal(&event.balance, "windowEvent.balance")?,
+        ));
+    }
+    let mut blocks = BTreeSet::from([cutoff]);
+    for (_, block, _) in &parsed {
+        if *block > cutoff && *block <= reference {
+            blocks.insert(*block);
+        }
+    }
+    for scored in scored_tokens {
+        for point in &scored.rates {
+            if point.from_block > cutoff && point.from_block <= reference {
+                blocks.insert(point.from_block);
+            }
+        }
+    }
+    let mut schedule: Vec<MaturingRatePoint> = Vec::new();
+    for block in blocks {
+        let mut total = BigUint::zero();
+        for scored in scored_tokens {
+            let token = scored.token.to_string();
+            let balance = parsed
+                .iter()
+                .rfind(|(event_token, event_block, _)| {
+                    *event_token == token && *event_block <= block
+                })
+                .map(|(_, _, balance)| Ok(balance.clone()))
+                .unwrap_or_else(|| {
+                    matured_tokens
+                        .iter()
+                        .find(|checkpoint| checkpoint.token == token)
+                        .map_or_else(|| Ok(BigUint::zero()), checkpoint_balance)
+                })?;
+            total += scaled_balance(balance, scored.decimals) * rate_at(scored, block)
+                / BigUint::from(SCORE_SCALE)
+                / BigUint::from(12u8);
+        }
+        let rate = total.to_string();
+        if schedule
+            .last()
+            .is_none_or(|last| last.score_per_second != rate)
+        {
+            schedule.push(MaturingRatePoint {
+                from_block: block.to_string(),
+                score_per_second: rate,
+            });
+        }
+    }
+    Ok(schedule)
+}
+
+/// Window events after a replay: carried events plus new ones, inside
+/// (cutoff, reference], ordered by block then token, one per token and block.
+fn window_events_within(
+    mut events: Vec<WindowBalanceEvent>,
+    cutoff: u64,
+    reference: u64,
+) -> Result<Vec<WindowBalanceEvent>, IncrementalScoreError> {
+    let mut keyed = std::collections::BTreeMap::new();
+    for event in events.drain(..) {
+        let block = decimal_u64(&event.block, "windowEvent.block")?;
+        decimal(&event.balance, "windowEvent.balance")?;
+        if block > cutoff && block <= reference {
+            keyed.insert((block, event.token.clone()), event);
+        }
+    }
+    Ok(keyed.into_values().collect())
+}
+
 async fn score_to_block<R: Rpc + ?Sized>(
     rpc: &R,
     scored_tokens: &[ScoredToken],
@@ -499,8 +658,19 @@ async fn score_to_block<R: Rpc + ?Sized>(
     previous_tokens: &[TokenCheckpoint],
     target_block: u64,
     target_block_hash: &str,
-) -> Result<(Vec<TokenCheckpoint>, BigUint, LogMetrics, bool, bool), IncrementalScoreError> {
+) -> Result<
+    (
+        Vec<TokenCheckpoint>,
+        BigUint,
+        LogMetrics,
+        bool,
+        bool,
+        Vec<WindowBalanceEvent>,
+    ),
+    IncrementalScoreError,
+> {
     let mut next_tokens = Vec::new();
+    let mut new_events = Vec::new();
     let mut numerator = BigUint::zero();
     let mut metrics = LogMetrics::default();
     let mut advanced = false;
@@ -518,6 +688,7 @@ async fn score_to_block<R: Rpc + ?Sized>(
                         LogMetrics::default(),
                         false,
                         false,
+                        Vec::new(),
                     ));
                 };
                 let stored = previous_tokens
@@ -536,7 +707,8 @@ async fn score_to_block<R: Rpc + ?Sized>(
                     new_token_checkpoint(scored, starting_block, balance, hash)
                 };
                 let cursor = checkpoint_cursor(&checkpoint)?;
-                let (transfer_metrics, token_advanced) = if cursor < target_block {
+                let start_balance = checkpoint_balance(&checkpoint)?;
+                let (transfer_metrics, token_advanced, token_events) = if cursor < target_block {
                     let (transfers, transfer_metrics) = erc20_transfers_for_accounts(
                         rpc,
                         scored.token,
@@ -547,6 +719,7 @@ async fn score_to_block<R: Rpc + ?Sized>(
                         LOG_RESULT_CAP,
                     )
                     .await?;
+                    let token_events = balance_events(&start_balance, account, &transfers)?;
                     advance_token_checkpoint(
                         &mut checkpoint,
                         scored,
@@ -555,11 +728,11 @@ async fn score_to_block<R: Rpc + ?Sized>(
                         target_block,
                         target_block_hash.to_owned(),
                     )?;
-                    (transfer_metrics, true)
+                    (transfer_metrics, true, token_events)
                 } else if cursor > target_block {
                     return Err(IncrementalScoreError::CursorRollback);
                 } else {
-                    (LogMetrics::default(), false)
+                    (LogMetrics::default(), false, Vec::new())
                 };
                 let actual_balance =
                     balance_of_at(rpc, scored.token, account, target_block).await?;
@@ -567,27 +740,53 @@ async fn score_to_block<R: Rpc + ?Sized>(
                     return Err(IncrementalScoreError::Malformed("replayedBalance"));
                 }
                 let token_numerator = token_numerator(&checkpoint, scored, target_block)?;
+                let token = scored.token.to_string();
+                let token_events = token_events
+                    .into_iter()
+                    .map(|(block, balance)| WindowBalanceEvent {
+                        token: token.clone(),
+                        block: block.to_string(),
+                        balance: balance.to_string(),
+                    })
+                    .collect::<Vec<_>>();
                 Ok((
                     Some(checkpoint),
                     token_numerator,
                     transfer_metrics,
                     token_advanced,
                     stored.is_none(),
+                    token_events,
                 ))
             }
         }))
         .await?;
-        for (checkpoint, token_numerator, token_metrics, token_advanced, token_missed) in replayed {
+        for (
+            checkpoint,
+            token_numerator,
+            token_metrics,
+            token_advanced,
+            token_missed,
+            token_events,
+        ) in replayed
+        {
             if let Some(checkpoint) = checkpoint {
                 next_tokens.push(checkpoint);
             }
+            new_events.extend(token_events);
             numerator += token_numerator;
             metrics = merge_metrics(metrics, token_metrics);
             advanced |= token_advanced;
             missed |= token_missed;
         }
     }
-    Ok((next_tokens, numerator, metrics, advanced, missed))
+    Ok((
+        next_tokens,
+        numerator,
+        metrics,
+        advanced,
+        missed,
+        new_events,
+    ))
 }
 
 pub async fn compute_incremental_score<R: Rpc + ?Sized>(
@@ -630,7 +829,7 @@ pub async fn compute_incremental_score_at<R: Rpc + ?Sized>(
     let previous_matured_tokens = previous
         .as_ref()
         .map_or(&[][..], |checkpoint| checkpoint.tokens.as_slice());
-    let (matured_tokens, matured_numerator, matured_metrics, matured_advanced, matured_missed) =
+    let (matured_tokens, matured_numerator, matured_metrics, matured_advanced, matured_missed, _) =
         score_to_block(
             rpc,
             &config.scored_tokens,
@@ -647,16 +846,22 @@ pub async fn compute_incremental_score_at<R: Rpc + ?Sized>(
         || matured_tokens.as_slice(),
         |checkpoint| checkpoint.visible_tokens.as_slice(),
     );
-    let (visible_tokens, visible_numerator, visible_metrics, visible_advanced, visible_missed) =
-        score_to_block(
-            rpc,
-            &config.scored_tokens,
-            account,
-            previous_visible_tokens,
-            reference.number,
-            &reference.hash,
-        )
-        .await?;
+    let (
+        visible_tokens,
+        visible_numerator,
+        visible_metrics,
+        visible_advanced,
+        visible_missed,
+        new_events,
+    ) = score_to_block(
+        rpc,
+        &config.scored_tokens,
+        account,
+        previous_visible_tokens,
+        reference.number,
+        &reference.hash,
+    )
+    .await?;
     let metrics = merge_metrics(matured_metrics, visible_metrics);
     let score = score_breakdown(&visible_numerator, &matured_numerator, &spent);
     let visible_token_numerators =
@@ -676,6 +881,34 @@ pub async fn compute_incremental_score_at<R: Rpc + ?Sized>(
     let matured_rates = live_score_rates(&matured_tokens, &config.scored_tokens, cutoff)?;
     let gross_score_per_second = visible_rates.iter().sum::<BigUint>();
     let maturing_score_per_second = matured_rates.iter().sum::<BigUint>();
+    // The visible replay continues from the previous visible checkpoint, so the
+    // window's earlier events come from the previous checkpoint (a cold replay
+    // starts at the cutoff and sees the whole window itself).
+    let mut window_events = previous
+        .as_ref()
+        .map_or_else(Vec::new, |checkpoint| checkpoint.window_events.clone());
+    window_events.extend(new_events);
+    let window_events = window_events_within(window_events, cutoff, reference.number)?;
+    let schedule = maturing_schedule(
+        &config.scored_tokens,
+        &matured_tokens,
+        &window_events,
+        cutoff,
+        reference.number,
+    )?;
+    // Fail soft: a schedule that does not end at the live rate is incomplete, so
+    // publish none (clients then fall back to maturingScorePerSecond).
+    let schedule_consistent = schedule
+        .first()
+        .is_some_and(|first| first.score_per_second == maturing_score_per_second.to_string())
+        && schedule
+            .last()
+            .is_some_and(|last| last.score_per_second == gross_score_per_second.to_string());
+    let maturing_schedule = if schedule_consistent {
+        schedule
+    } else {
+        Vec::new()
+    };
     let token_scores = config
         .scored_tokens
         .iter()
@@ -725,6 +958,7 @@ pub async fn compute_incremental_score_at<R: Rpc + ?Sized>(
         account: account.to_string(),
         tokens: matured_tokens,
         visible_tokens,
+        window_events,
     };
     let snapshot = CachedInsuranceScoreSnapshot {
         snapshot_version: SCORE_SNAPSHOT_VERSION,
@@ -744,6 +978,7 @@ pub async fn compute_incremental_score_at<R: Rpc + ?Sized>(
         available_score: score.available_score.to_string(),
         gross_score_per_second: gross_score_per_second.to_string(),
         maturing_score_per_second: maturing_score_per_second.to_string(),
+        maturing_schedule,
         token_scores,
         scored_tokens: config
             .scored_tokens
