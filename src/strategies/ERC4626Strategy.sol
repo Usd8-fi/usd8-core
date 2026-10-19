@@ -105,4 +105,9 @@ contract ERC4626Strategy is IStrategy, StrategyBase {
     function totalAssets() public view returns (uint256) {
         return vault.convertToAssets(vault.balanceOf(address(this)));
     }
+
+    /// @dev The vault shares are the position; they can only leave via {withdraw}.
+    function _isPositionToken(address token) internal view override returns (bool) {
+        return token == address(vault);
+    }
 }
