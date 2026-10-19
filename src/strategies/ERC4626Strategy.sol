@@ -99,6 +99,17 @@ contract ERC4626Strategy is IStrategy, StrategyBase {
         emit Withdrawn(received);
     }
 
+    /// @notice Emergency recovery: transfer all vault shares to `to`, an approved
+    ///         Treasury strategy over the same vault. Timelock only; add `to` with
+    ///         `addStrategy` first.
+    ///         Not checked on-chain (deliberately, it is an emergency path): the timelock
+    ///         must make sure `to` values the token it receives. Migrating into a strategy
+    ///         that does not count it (e.g. these vault shares into a strategy
+    ///         over a different vault) drops the funds from the reserve.
+    function migratePosition(address to) external nonReentrant {
+        _migratePositionToken(IERC20(address(vault)), to);
+    }
+
     /// @inheritdoc IStrategy
     /// @dev convertToAssets(balanceOf(this)) reflects principal, accrued yield,
     ///      and any fee-share dilution at the current vault share price.

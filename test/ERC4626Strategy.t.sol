@@ -8,6 +8,7 @@ import {ERC4626} from "@openzeppelin/contracts/token/ERC20/extensions/ERC4626.so
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {ERC4626Strategy} from "../src/strategies/ERC4626Strategy.sol";
+import {StrategyBase} from "../src/strategies/StrategyBase.sol";
 
 import {Registry} from "../src/Registry.sol";
 import {MockERC20} from "./mocks/MockERC20.sol";
@@ -85,9 +86,18 @@ contract WithdrawalFeeVault is ERC20, ERC4626 {
 
 contract MockTreasuryReserveAsset {
     IERC20 public immutable USDC;
+    address[] public strategies;
 
     constructor(IERC20 usdc_) {
         USDC = usdc_;
+    }
+
+    function strategiesLength() external view returns (uint256) {
+        return strategies.length;
+    }
+
+    function approveStrategy(address strategy) external {
+        strategies.push(strategy);
     }
 }
 
@@ -162,5 +172,66 @@ contract ERC4626StrategyTest is Test {
 
         assertEq(sharesBefore - vault.balanceOf(address(strategy)), expectedShares);
         assertGe(usdc.balanceOf(TREASURY), amount);
+    }
+
+    // ─────────────────────────── Emergency migration ───────────────────────────
+
+    function _fundedAppreciatedStrategy() internal returns (ERC4626Strategy strategy, AppreciatedVault vault) {
+        vault = new AppreciatedVault(IERC20(MAINNET_USDC));
+        strategy = new ERC4626Strategy(TREASURY, registry, vault);
+        usdc.mint(address(strategy), 100e6);
+        vm.prank(TREASURY);
+        strategy.deploy(100e6);
+    }
+
+    function test_TimelockMigratesAllVaultSharesToAnApprovedStrategy() public {
+        (ERC4626Strategy strategy, AppreciatedVault vault) = _fundedAppreciatedStrategy();
+        ERC4626Strategy destination = new ERC4626Strategy(TREASURY, registry, vault);
+        uint256 shares = vault.balanceOf(address(strategy));
+        uint256 value = strategy.totalAssets();
+
+        // Not in Treasury's queue yet: the shares would stop counting toward the reserve.
+        vm.prank(TIMELOCK);
+        vm.expectRevert(
+            abi.encodeWithSelector(StrategyBase.DestinationNotApprovedStrategy.selector, address(destination))
+        );
+        strategy.migratePosition(address(destination));
+
+        MockTreasuryReserveAsset(TREASURY).approveStrategy(address(strategy));
+        MockTreasuryReserveAsset(TREASURY).approveStrategy(address(destination));
+        vm.expectEmit(address(strategy));
+        emit StrategyBase.PositionMigrated(address(destination), shares);
+        vm.prank(TIMELOCK);
+        strategy.migratePosition(address(destination));
+
+        assertEq(vault.balanceOf(address(destination)), shares, "destination holds the whole position");
+        assertEq(strategy.totalAssets(), 0);
+        assertEq(destination.totalAssets(), value, "value still counted, now by the destination");
+    }
+
+    function test_MigrationIsTimelockOnly() public {
+        (ERC4626Strategy strategy,) = _fundedAppreciatedStrategy();
+        address[3] memory callers = [ADMIN, TREASURY, address(0xBAD)];
+        for (uint256 i; i < callers.length; i++) {
+            vm.prank(callers[i]);
+            vm.expectRevert(abi.encodeWithSelector(Registry.UnauthorizedTimelock.selector, callers[i]));
+            strategy.migratePosition(address(0x5AFE));
+        }
+    }
+
+    function test_MigrationRejectsBadRecipientsAndEmptyPositions() public {
+        (ERC4626Strategy strategy, AppreciatedVault vault) = _fundedAppreciatedStrategy();
+        ERC4626Strategy destination = new ERC4626Strategy(TREASURY, registry, vault);
+        MockTreasuryReserveAsset(TREASURY).approveStrategy(address(strategy));
+        MockTreasuryReserveAsset(TREASURY).approveStrategy(address(destination));
+        vm.startPrank(TIMELOCK);
+        vm.expectRevert(abi.encodeWithSelector(StrategyBase.InvalidMigrationRecipient.selector, address(0)));
+        strategy.migratePosition(address(0));
+        vm.expectRevert(abi.encodeWithSelector(StrategyBase.InvalidMigrationRecipient.selector, address(strategy)));
+        strategy.migratePosition(address(strategy));
+        strategy.migratePosition(address(destination));
+        vm.expectRevert(StrategyBase.NothingToMigrate.selector);
+        strategy.migratePosition(address(destination));
+        vm.stopPrank();
     }
 }

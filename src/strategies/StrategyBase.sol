@@ -19,6 +19,11 @@ interface ITreasuryReserveAsset {
     function USDC() external view returns (IERC20);
 }
 
+interface ITreasuryStrategyQueue {
+    function strategiesLength() external view returns (uint256);
+    function strategies(uint256 index) external view returns (address);
+}
+
 /// @title StrategyBase
 /// @notice Shared authorization, reserve-asset discovery and reward plumbing for
 ///         Treasury strategies.
@@ -41,6 +46,9 @@ abstract contract StrategyBase is SharedBase {
     error InvalidRewardsRecipient(address recipient);
     error MerklConfigNotApplied();
     error NoStrayUsdc();
+    error InvalidMigrationRecipient(address recipient);
+    error DestinationNotApprovedStrategy(address destination);
+    error NothingToMigrate();
 
     /// @notice Emitted when a Merkl operator is enabled or disabled for this strategy.
     event MerklOperatorSet(address indexed distributor, address indexed operator, bool enabled);
@@ -50,6 +58,9 @@ abstract contract StrategyBase is SharedBase {
 
     /// @notice Emitted when stray USDC held by the strategy is returned to Treasury.
     event StrayUsdcReturned(uint256 amount);
+
+    /// @notice Emitted when the timelock moves the strategy's whole position to `to`.
+    event PositionMigrated(address indexed to, uint256 amount);
 
     constructor(address treasury_, Registry registry_) {
         if (treasury_ == address(0)) revert ZeroAddress();
@@ -110,6 +121,38 @@ abstract contract StrategyBase is SharedBase {
         if (amount == 0) revert NoStrayUsdc();
         USDC.safeTransfer(treasury, amount);
         emit StrayUsdcReturned(amount);
+    }
+
+    // ─────────────────────────── Emergency position migration ───────────────────────────
+
+    /// @dev Migration may only target another strategy already in Treasury's queue,
+    ///      so migrated funds keep counting toward the reserve. The timelock adds the
+    ///      destination with `Treasury.addStrategy` first (both calls in one batch once
+    ///      the TimelockController governs) and can remove this strategy afterwards.
+    function _requireApprovedDestination(address to) internal view {
+        if (to == address(0) || to == address(this)) revert InvalidMigrationRecipient(to);
+        ITreasuryStrategyQueue queue = ITreasuryStrategyQueue(treasury);
+        uint256 n = queue.strategiesLength();
+        for (uint256 i = 0; i < n; i++) {
+            if (queue.strategies(i) == to) return;
+        }
+        revert DestinationNotApprovedStrategy(to);
+    }
+
+    /// @dev Moves this strategy's entire balance of the token that represents its
+    ///      position to `to`, which must be an approved Treasury strategy. Only queue
+    ///      membership is enforced; that `to` counts this token (e.g. a new strategy
+    ///      over the same vault) is the timelock's responsibility, deliberately
+    ///      unchecked on-chain because this is an emergency path. Timelock only, and
+    ///      deliberately not pause-gated: it is the recovery path if
+    ///      {IStrategy-withdraw} can no longer return funds.
+    function _migratePositionToken(IERC20 token, address to) internal {
+        _requireTimelock();
+        _requireApprovedDestination(to);
+        uint256 amount = token.balanceOf(address(this));
+        if (amount == 0) revert NothingToMigrate();
+        token.safeTransfer(to, amount);
+        emit PositionMigrated(to, amount);
     }
 
     // ─────────────────────────── Sweep policy ───────────────────────────
