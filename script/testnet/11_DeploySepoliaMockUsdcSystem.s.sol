@@ -72,7 +72,7 @@ contract DeploySepoliaMockUsdcSystemScript is Script {
         Treasury treasury;
         address savingsBootstrap;
         address savingsVault;
-        address savingsAdapter;
+        address savingsProfitForwarder;
         address coverPoolImplementation;
         address coverPoolBeacon;
         SingleAssetCoverPool pool;
@@ -236,7 +236,7 @@ contract DeploySepoliaMockUsdcSystemScript is Script {
             })
         );
         s.savingsVault = savings.vault;
-        s.savingsAdapter = savings.adapter;
+        s.savingsProfitForwarder = savings.forwarder;
 
         s.coverPoolImplementation = address(new SingleAssetCoverPool());
         s.coverPoolBeacon = address(new UpgradeableBeacon(s.coverPoolImplementation, r.timelock));
@@ -314,7 +314,8 @@ contract DeploySepoliaMockUsdcSystemScript is Script {
                 s.savingsVault,
                 abi.encodeCall(IERC4626.convertToAssets, (1e18))
             );
-        s.treasury.setProfitReceiver(s.savingsAdapter, 0, Treasury.RevenueDistributionMode.ReceiveProfitDistribution);
+        s.treasury
+            .setProfitReceiver(s.savingsProfitForwarder, 0, Treasury.RevenueDistributionMode.ReceiveProfitDistribution);
 
         s.aaveStrategy = address(new ERC4626Strategy(address(s.treasury), s.registry, IERC4626(s.aaveUsdcVault)));
         s.morphoStrategy = address(new ERC4626Strategy(address(s.treasury), s.registry, IERC4626(s.morphoUsdcVault)));
@@ -346,7 +347,7 @@ contract DeploySepoliaMockUsdcSystemScript is Script {
         console2.log("treasury", address(s.treasury));
         console2.log("savingsBootstrap", s.savingsBootstrap);
         console2.log("savingsVault", s.savingsVault);
-        console2.log("savingsAdapter", s.savingsAdapter);
+        console2.log("savingsProfitForwarder", s.savingsProfitForwarder);
         console2.log("coverPoolImplementation", s.coverPoolImplementation);
         console2.log("coverPoolBeacon", s.coverPoolBeacon);
         console2.log("coverPool", address(s.pool));

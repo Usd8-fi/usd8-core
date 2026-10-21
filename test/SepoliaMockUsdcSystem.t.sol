@@ -133,7 +133,7 @@ contract SepoliaMockUsdcSystemTest is Test {
             address(s.treasury),
             s.savingsBootstrap,
             s.savingsVault,
-            s.savingsAdapter,
+            s.savingsProfitForwarder,
             s.coverPoolImplementation,
             s.coverPoolBeacon,
             address(s.pool),

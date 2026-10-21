@@ -30,7 +30,7 @@ import {ERC4626} from "@openzeppelin/contracts/token/ERC20/extensions/ERC4626.so
 import {VaultV2} from "vault-v2/src/VaultV2.sol";
 import {VaultV2Factory} from "vault-v2/src/VaultV2Factory.sol";
 import {IVaultV2} from "vault-v2/src/interfaces/IVaultV2.sol";
-import {USD8SavingsAdapter} from "../src/adapters/USD8SavingsAdapter.sol";
+import {sUSD8MorphoProfitForwarder} from "../src/savings/sUSD8MorphoProfitForwarder.sol";
 
 contract TreasuryTest is Test {
     Registry registry;
@@ -98,18 +98,13 @@ contract TreasuryTest is Test {
         assertTrue(registry.isAdmin(admin));
     }
 
-    function _deployMorphoSavings() internal returns (VaultV2 vault, USD8SavingsAdapter adapter) {
+    function _deployMorphoSavings() internal returns (VaultV2 vault, sUSD8MorphoProfitForwarder forwarder) {
         VaultV2Factory factory = new VaultV2Factory();
         vault = VaultV2(factory.createVaultV2(address(this), address(usd8), keccak256("sUSD8")));
-        adapter = new USD8SavingsAdapter(address(vault));
+        forwarder = new sUSD8MorphoProfitForwarder(IVaultV2(address(vault)));
         vault.setCurator(address(this));
         _executeMorpho(vault, abi.encodeCall(IVaultV2.setIsAllocator, (address(this), true)));
-        _executeMorpho(vault, abi.encodeCall(IVaultV2.addAdapter, (address(adapter))));
-        bytes memory idData = abi.encode("this", address(adapter));
-        _executeMorpho(vault, abi.encodeCall(IVaultV2.increaseAbsoluteCap, (idData, type(uint128).max)));
-        _executeMorpho(vault, abi.encodeCall(IVaultV2.increaseRelativeCap, (idData, 1e18)));
         vault.setMaxRate(20e16 / uint256(365 days));
-        vault.setLiquidityAdapterAndData(address(adapter), "");
     }
 
     function _executeMorpho(VaultV2 vault, bytes memory data) internal {
@@ -545,8 +540,8 @@ contract TreasuryTest is Test {
     }
 
     /// forge-config: default.isolate = true
-    function test_HarvestAndDistributeToMorphoSavingsAdapter() public {
-        (VaultV2 savings, USD8SavingsAdapter adapter) = _deployMorphoSavings();
+    function test_HarvestAndDistributeToMorphoSavingsForwarder() public {
+        (VaultV2 savings, sUSD8MorphoProfitForwarder forwarder) = _deployMorphoSavings();
         usdc.mint(alice, 100e6);
         vm.startPrank(alice);
         usdc.approve(address(treasury), 100e6);
@@ -558,13 +553,14 @@ contract TreasuryTest is Test {
         usdc.mint(address(treasury), 20e6); // surplus → 19.9e18
 
         vm.startPrank(admin);
-        treasury.setProfitReceiver(address(adapter), 1, Treasury.RevenueDistributionMode.ReceiveProfitDistribution);
+        treasury.setProfitReceiver(address(forwarder), 1, Treasury.RevenueDistributionMode.ReceiveProfitDistribution);
         treasury.setProfitReceiver(recipient, 1, Treasury.RevenueDistributionMode.DirectTransfer);
         treasury.harvestAndDistribute(); // 3.98e18 fee; 15.92e18 split 1:1
         vm.stopPrank();
 
         assertEq(usd8.balanceOf(recipient), 7.96e18);
-        assertEq(usd8.balanceOf(address(adapter)), 107.96e18);
+        assertEq(usd8.balanceOf(address(savings)), 107.96e18, "profit forwarded into the vault");
+        assertEq(usd8.balanceOf(address(forwarder)), 0, "forwarder holds nothing");
         assertEq(savings.totalAssets(), 100e18, "maxRate prevents instant jump");
     }
 

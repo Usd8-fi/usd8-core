@@ -7,12 +7,12 @@ import {VaultV2} from "vault-v2/src/VaultV2.sol";
 import {VaultV2Factory} from "vault-v2/src/VaultV2Factory.sol";
 import {IVaultV2} from "vault-v2/src/interfaces/IVaultV2.sol";
 import {MockERC20} from "../mocks/MockERC20.sol";
-import {USD8SavingsAdapter} from "../../src/adapters/USD8SavingsAdapter.sol";
+import {sUSD8MorphoProfitForwarder} from "../../src/savings/sUSD8MorphoProfitForwarder.sol";
 
 contract USD8SavingsHandler is Test {
     MockERC20 public immutable asset;
     VaultV2 public immutable vault;
-    USD8SavingsAdapter public immutable adapter;
+    sUSD8MorphoProfitForwarder public immutable forwarder;
     address[2] internal actors;
 
     uint256 public ghostMinted;
@@ -22,10 +22,16 @@ contract USD8SavingsHandler is Test {
     uint256 public successfulWarps;
     uint256 public successfulShareTransfers;
 
-    constructor(MockERC20 asset_, VaultV2 vault_, USD8SavingsAdapter adapter_, address actorA, address actorB) {
+    constructor(
+        MockERC20 asset_,
+        VaultV2 vault_,
+        sUSD8MorphoProfitForwarder forwarder_,
+        address actorA,
+        address actorB
+    ) {
         asset = asset_;
         vault = vault_;
-        adapter = adapter_;
+        forwarder = forwarder_;
         actors = [actorA, actorB];
     }
 
@@ -64,8 +70,8 @@ contract USD8SavingsHandler is Test {
         if (balance == 0 || vault.totalSupply() == 0) return;
         uint256 amount = bound(amountSeed, 1, balance);
         vm.startPrank(actor_);
-        asset.approve(address(adapter), amount);
-        adapter.receiveProfitDistribution(amount);
+        asset.approve(address(forwarder), amount);
+        forwarder.receiveProfitDistribution(amount);
         vm.stopPrank();
         successfulProfitDistributions++;
     }
@@ -95,7 +101,7 @@ contract USD8SavingsHandler is Test {
 contract USD8SavingsInvariantTest is StdInvariant, Test {
     MockERC20 asset;
     VaultV2 vault;
-    USD8SavingsAdapter adapter;
+    sUSD8MorphoProfitForwarder forwarder;
     USD8SavingsHandler handler;
 
     address constant ALICE = address(0xA11CE);
@@ -105,10 +111,10 @@ contract USD8SavingsInvariantTest is StdInvariant, Test {
         asset = new MockERC20("USD8", "USD8", 18);
         VaultV2Factory factory = new VaultV2Factory();
         vault = VaultV2(factory.createVaultV2(address(this), address(asset), bytes32("sUSD8")));
-        adapter = new USD8SavingsAdapter(address(vault));
-        _configureAdapter();
+        forwarder = new sUSD8MorphoProfitForwarder(IVaultV2(address(vault)));
+        _configureVault();
 
-        handler = new USD8SavingsHandler(asset, vault, adapter, ALICE, BOB);
+        handler = new USD8SavingsHandler(asset, vault, forwarder, ALICE, BOB);
         bytes4[] memory selectors = new bytes4[](6);
         selectors[0] = USD8SavingsHandler.mintActor.selector;
         selectors[1] = USD8SavingsHandler.deposit.selector;
@@ -136,8 +142,7 @@ contract USD8SavingsInvariantTest is StdInvariant, Test {
     }
 
     function invariant_underlyingSupplyIsFullyConserved() public view {
-        uint256 accounted = asset.balanceOf(ALICE) + asset.balanceOf(BOB) + asset.balanceOf(address(vault))
-            + asset.balanceOf(address(adapter));
+        uint256 accounted = asset.balanceOf(ALICE) + asset.balanceOf(BOB) + asset.balanceOf(address(vault));
         assertEq(asset.totalSupply(), handler.ghostMinted(), "mint ghost drift");
         assertEq(accounted, asset.totalSupply(), "underlying conservation");
     }
@@ -146,34 +151,23 @@ contract USD8SavingsInvariantTest is StdInvariant, Test {
         assertEq(vault.totalSupply(), vault.balanceOf(ALICE) + vault.balanceOf(BOB), "share conservation");
     }
 
-    function invariant_adapterAllocationNeverExceedsControlledAssets() public view {
-        assertLe(vault.allocation(adapter.adapterId()), asset.balanceOf(address(adapter)), "allocation exceeds assets");
+    function invariant_forwarderNeverHoldsFunds() public view {
+        assertEq(asset.balanceOf(address(forwarder)), 0, "forwarder retained assets");
     }
 
-    function invariant_realAssetsMatchesAdapterPolicy() public view {
-        uint256 allocation = vault.allocation(adapter.adapterId());
-        uint256 expected = allocation == 0 ? 0 : asset.balanceOf(address(adapter));
-        assertEq(adapter.realAssets(), expected, "realAssets policy drift");
+    function invariant_vaultHasNoAdapters() public view {
+        assertEq(vault.adaptersLength(), 0, "unexpected adapter");
+        assertEq(vault.liquidityAdapter(), address(0), "unexpected liquidity adapter");
     }
 
     function invariant_reportedAssetsNeverExceedControlledAssets() public view {
-        uint256 controlled = asset.balanceOf(address(vault)) + asset.balanceOf(address(adapter));
-        assertLe(vault.totalAssets(), controlled, "vault reports unbacked assets");
+        assertLe(vault.totalAssets(), asset.balanceOf(address(vault)), "vault reports unbacked assets");
     }
 
-    function invariant_liquidityAdapterKeepsVaultIdleBalanceEmpty() public view {
-        assertEq(asset.balanceOf(address(vault)), 0, "idle assets bypassed adapter");
-    }
-
-    function _configureAdapter() internal {
+    function _configureVault() internal {
         vault.setCurator(address(this));
         _execute(abi.encodeCall(IVaultV2.setIsAllocator, (address(this), true)));
-        _execute(abi.encodeCall(IVaultV2.addAdapter, (address(adapter))));
-        bytes memory idData = abi.encode("this", address(adapter));
-        _execute(abi.encodeCall(IVaultV2.increaseAbsoluteCap, (idData, type(uint128).max)));
-        _execute(abi.encodeCall(IVaultV2.increaseRelativeCap, (idData, 1e18)));
         vault.setMaxRate(20e16 / uint256(365 days));
-        vault.setLiquidityAdapterAndData(address(adapter), "");
     }
 
     function _execute(bytes memory data) internal {

@@ -15,18 +15,21 @@ import {IVaultV2} from "vault-v2/src/interfaces/IVaultV2.sol";
 import {IVaultV2Factory} from "vault-v2/src/interfaces/IVaultV2Factory.sol";
 import {USD8} from "../USD8.sol";
 import {Treasury} from "../Treasury.sol";
-import {USD8SavingsAdapter} from "../adapters/USD8SavingsAdapter.sol";
+import {sUSD8MorphoProfitForwarder} from "../savings/sUSD8MorphoProfitForwarder.sol";
 
 /// @title USD8 Savings Bootstrap
-/// @notice Deploys, configures, and seeds a Morpho Vault V2 USD8 savings vault once.
-/// @dev Seed shares are irrecoverable only when `seedSink` is an irrecoverable address.
+/// @notice Deploys, configures, and seeds a Morpho Vault V2 USD8 savings vault once,
+///         plus its Treasury profit forwarder.
+/// @dev The vault has no adapters: deposits stay idle in the vault and profit is
+///      forwarded into it, released by `maxRate`. Seed shares are irrecoverable
+///      only when `seedSink` is an irrecoverable address.
 contract USD8SavingsBootstrap {
     using SafeERC20 for IERC20;
 
     struct Deployment {
         address bootstrap;
         address vault;
-        address adapter;
+        address forwarder;
     }
 
     struct Config {
@@ -77,17 +80,10 @@ contract USD8SavingsBootstrap {
         vault.setSymbol("sUSD8");
         vault.setCurator(address(this));
 
-        d.adapter = address(new USD8SavingsAdapter(d.vault));
+        d.forwarder = address(new sUSD8MorphoProfitForwarder(vault));
 
         _execute(vault, abi.encodeCall(IVaultV2.setIsAllocator, (address(this), true)));
-        _execute(vault, abi.encodeCall(IVaultV2.addAdapter, (d.adapter)));
-
-        bytes memory idData = abi.encode("this", d.adapter);
-        _execute(vault, abi.encodeCall(IVaultV2.increaseAbsoluteCap, (idData, type(uint128).max)));
-        _execute(vault, abi.encodeCall(IVaultV2.increaseRelativeCap, (idData, 1e18)));
-
         vault.setMaxRate(config.maxRate);
-        vault.setLiquidityAdapterAndData(d.adapter, "");
 
         IERC20 usdc = IERC20(address(config.treasury.USDC()));
         usdc.forceApprove(address(config.treasury), config.seedUsdc);
