@@ -10,3 +10,6 @@
 [submodule "lib/vault-v2"]
 	path = lib/vault-v2
 	url = https://github.com/morpho-org/vault-v2
+[submodule "hooks/uniswap-v4-psm/lib/v4-hooks-public"]
+	path = hooks/uniswap-v4-psm/lib/v4-hooks-public
+	url = https://github.com/Uniswap/v4-hooks-public
