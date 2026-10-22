@@ -137,6 +137,17 @@ impl SettlementRun {
         self.latest_incident.root.eq_ignore_ascii_case(ZERO_ROOT)
     }
 
+    /// Cover pools excluded from this incident's budget because their asset
+    /// is the insured token itself (circular cover). They stay in the
+    /// snapshot-aligned pool arrays with a zero payout.
+    pub fn excluded_pools(&self) -> Vec<Address> {
+        circular_pools(
+            &self.pool_order,
+            &self.pool_addrs,
+            self.incident.insured_token,
+        )
+    }
+
     pub fn root_matches(&self) -> bool {
         self.output
             .root
@@ -270,9 +281,30 @@ impl SettlementRun {
             "poolOrder": self.pool_order.iter().map(ToString::to_string).collect::<Vec<_>>(),
             "poolAddrs": self.pool_addrs.iter().map(ToString::to_string).collect::<Vec<_>>(),
             "poolPayouts": self.output.pool_payouts.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "excludedPools": self.excluded_pools().iter().map(ToString::to_string).collect::<Vec<_>>(),
             "rows": rows,
         })
     }
+}
+
+/// A cover pool cannot insure its own asset: when the pool asset equals the
+/// incident's insured token, the pool is excluded from that incident's budget.
+pub fn is_circular_pool(pool_asset: Address, insured_token: Address) -> bool {
+    pool_asset == insured_token
+}
+
+/// Pool addresses (in snapshot order) whose asset is the insured token.
+pub fn circular_pools(
+    pool_assets: &[Address],
+    pool_addrs: &[Address],
+    insured_token: Address,
+) -> Vec<Address> {
+    pool_assets
+        .iter()
+        .zip(pool_addrs)
+        .filter(|(asset, _)| is_circular_pool(**asset, insured_token))
+        .map(|(_, pool)| *pool)
+        .collect()
 }
 
 fn merge_metrics(left: LogMetrics, right: LogMetrics) -> LogMetrics {
@@ -577,8 +609,17 @@ pub async fn build_settlement<R: Rpc + ?Sized>(
     for state in
         pool_states_at(rpc.as_ref(), config, &pool_pairs, anchors.window_end.number).await?
     {
+        // Circular cover: a pool whose asset is the insured token cannot pay
+        // out for that token's incident. Keep the pool in the snapshot-aligned
+        // array (the contract requires length parity) but contribute zero
+        // balance so it is excluded from the budget and every payout row.
+        let balance = if is_circular_pool(state.asset, provisional.insured_token) {
+            BigUint::zero()
+        } else {
+            state.balance
+        };
         pools.push(PoolInput {
-            balance: state.balance,
+            balance,
             asset_usd: state.asset_usd,
             asset_decimals: u32::from(state.asset_decimals),
         });

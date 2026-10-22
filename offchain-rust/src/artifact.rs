@@ -1,5 +1,5 @@
 use crate::config::BootstrapConfig;
-use crate::engine::SettlementRun;
+use crate::engine::{SettlementRun, is_circular_pool};
 use crate::typed_data::{SettlementDigestInput, settlement_digest};
 use crate::{MerkleRow, SettlementTree, claim_set_hash, settlement_input_hash};
 use num_bigint::BigUint;
@@ -37,6 +37,26 @@ pub fn verify_run(run: &SettlementRun, config: &BootstrapConfig) -> Result<(), A
         return Err(ArtifactError::Invariant(
             "config hash does not reproduce".to_owned(),
         ));
+    }
+
+    if run.pool_order.len() != run.pool_addrs.len() {
+        return Err(ArtifactError::Invariant(
+            "pool asset/address arrays have different lengths".to_owned(),
+        ));
+    }
+    for (index, asset) in run.pool_order.iter().enumerate() {
+        if !is_circular_pool(*asset, run.incident.insured_token) {
+            continue;
+        }
+        let nonzero = |amounts: &[BigUint]| amounts.get(index).is_some_and(|a| !a.is_zero());
+        if nonzero(&run.output.pool_payouts)
+            || run.output.rows.iter().any(|row| nonzero(&row.amounts))
+        {
+            return Err(ArtifactError::Invariant(format!(
+                "circular cover pool {} (asset is the insured token) has a nonzero payout",
+                run.pool_addrs[index]
+            )));
+        }
     }
 
     let replayed_claim_set =

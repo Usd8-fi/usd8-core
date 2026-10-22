@@ -781,6 +781,148 @@ async fn engine_batches_two_pool_storage_reads_in_one_request() {
     assert_eq!(count, 25); // pool topology/policy and multi-pool storage are grouped
 }
 
+/// Adds a second cover pool whose asset is `asset` (with `total_assets` in it) to the fixture.
+fn add_second_pool(
+    rpc: &mut EngineRpc,
+    second_asset: &str,
+    second_pool: &str,
+    total_assets: u64,
+) -> BootstrapConfig {
+    let responses = Arc::make_mut(&mut rpc.responses);
+    responses.insert(
+        (
+            REGISTRY.into(),
+            format!("0x{}", hex::encode(IRegistry::coverPoolsCall::SELECTOR)),
+        ),
+        encoded::<IRegistry::coverPoolsCall>(&IRegistry::coverPoolsReturn {
+            assets: vec![aa(ASSET), aa(second_asset)],
+            poolAddrs: vec![aa(POOL), aa(second_pool)],
+        }),
+    );
+    responses.insert(
+        (
+            second_pool.into(),
+            format!(
+                "0x{}",
+                hex::encode(ISingleAssetCoverPool::assetCall::SELECTOR)
+            ),
+        ),
+        encoded::<ISingleAssetCoverPool::assetCall>(&aa(second_asset)),
+    );
+    responses.insert(
+        (
+            second_pool.into(),
+            format!(
+                "0x{}",
+                hex::encode(ISingleAssetCoverPool::totalAssetsCall::SELECTOR)
+            ),
+        ),
+        encoded::<ISingleAssetCoverPool::totalAssetsCall>(&U256::from(total_assets)),
+    );
+    responses.insert(
+        (
+            second_asset.into(),
+            format!("0x{}", hex::encode(IERC20::decimalsCall::SELECTOR)),
+        ),
+        encoded::<IERC20::decimalsCall>(&0),
+    );
+    BootstrapConfig::derived(
+        ka(REGISTRY),
+        ka(DEFI),
+        BOOSTER_ID,
+        100,
+        [(ka(ASSET), ka(FEED)), (ka(second_asset), ka(FEED))]
+            .into_iter()
+            .collect(),
+        129_600,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn cover_pool_holding_the_insured_token_is_excluded_from_the_budget() {
+    // Baseline: the single ASSET pool (1000 units, $1) pays the claim 80 net / 100 gross.
+    let (rpc, config) = fixture();
+    let baseline = build_settlement(Arc::new(rpc), &config, 7u8.into(), ScoreMode::Raw)
+        .await
+        .unwrap();
+    assert_eq!(baseline.output.pool_payouts, vec![BigUint::from(100u8)]);
+
+    // Add a second pool whose asset IS the insured token, 10x larger than the first.
+    let insured_pool = "0x0000000000000000000000000000000000006003";
+    let (mut rpc, _) = fixture();
+    let config = add_second_pool(&mut rpc, INSURED, insured_pool, 10_000);
+    let run = build_settlement(Arc::new(rpc), &config, 7u8.into(), ScoreMode::Raw)
+        .await
+        .unwrap();
+    verify_run(&run, &config).unwrap();
+
+    // Snapshot parity is preserved: both pools stay in the arrays...
+    assert_eq!(run.pool_addrs, vec![ka(POOL), ka(insured_pool)]);
+    assert_eq!(run.excluded_pools(), vec![ka(insured_pool)]);
+    // ...but the circular pool contributes nothing, and the budget equals the baseline.
+    assert_eq!(
+        run.output.pool_payouts,
+        vec![BigUint::from(100u8), BigUint::from(0u8)]
+    );
+    assert_eq!(
+        run.output.rows[0].amounts,
+        vec![BigUint::from(80u8), BigUint::from(0u8)]
+    );
+    assert_eq!(
+        run.output.rows[0].payout_usd,
+        baseline.output.rows[0].payout_usd
+    );
+    let artifact = run.artifact(&config, false);
+    assert_eq!(
+        artifact["excludedPools"],
+        json!([ka(insured_pool).to_string()])
+    );
+    assert_eq!(artifact["poolPayouts"], json!(["100", "0"]));
+}
+
+#[tokio::test]
+async fn cover_pool_holding_a_different_asset_is_not_excluded() {
+    let other_asset = "0x0000000000000000000000000000000000007002";
+    let other_pool = "0x0000000000000000000000000000000000006002";
+    let (mut rpc, _) = fixture();
+    let config = add_second_pool(&mut rpc, other_asset, other_pool, 1_000);
+    let run = build_settlement(Arc::new(rpc), &config, 7u8.into(), ScoreMode::Raw)
+        .await
+        .unwrap();
+    verify_run(&run, &config).unwrap();
+    assert!(run.excluded_pools().is_empty());
+    // Same claim, same cap: the payout is split pro-rata across both pools.
+    assert_eq!(
+        run.output.rows[0].amounts,
+        vec![BigUint::from(40u8), BigUint::from(40u8)]
+    );
+    assert_eq!(
+        run.output.pool_payouts,
+        vec![BigUint::from(50u8), BigUint::from(50u8)]
+    );
+    assert_eq!(run.artifact(&config, false)["excludedPools"], json!([]));
+}
+
+#[tokio::test]
+async fn verifier_rejects_a_nonzero_payout_from_a_circular_pool() {
+    let insured_pool = "0x0000000000000000000000000000000000006003";
+    let (mut rpc, _) = fixture();
+    let config = add_second_pool(&mut rpc, INSURED, insured_pool, 10_000);
+    let mut run = build_settlement(Arc::new(rpc), &config, 7u8.into(), ScoreMode::Raw)
+        .await
+        .unwrap();
+    // Tamper: move 1 gross unit onto the circular pool (row 1 net = 0 stays, so
+    // break both the totals and the circular invariant deliberately via the row).
+    run.output.rows[0].amounts[1] = BigUint::from(8u8);
+    run.output.pool_payouts[1] = BigUint::from(10u8);
+    let error = verify_run(&run, &config).unwrap_err().to_string();
+    assert!(
+        error.contains("circular cover pool"),
+        "unexpected error: {error}"
+    );
+}
+
 #[tokio::test]
 async fn boosters_use_the_same_preincident_window_and_historical_minimum() {
     // The insured-token window is [75, 80]. Endpoint balances alone would miss the dip.
