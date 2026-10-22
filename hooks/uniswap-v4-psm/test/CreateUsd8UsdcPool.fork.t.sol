@@ -112,4 +112,70 @@ contract CreateUsd8UsdcPoolForkTest is Test {
         CreateUsd8UsdcPool.Plan memory p = script.plan(ADMIN, 9_500e18, 9_500e6, 500e18, 500e6);
         assertApproxEqAbs(p.usdcToMint, 6_000e6, 20e6, "mints only the missing ~6k");
     }
+
+    /// A buy large enough to empty the tight range keeps filling against the backstop at a worse
+    /// price. Once every USD8 is bought, nothing more trades: the swap takes only what exists, but
+    /// the pool's recorded price runs to Uniswap's maximum tick until someone sells USD8 back in.
+    function test_LargeBuyRunsIntoBackstopThenStops() public {
+        uint256 pmUsd8Start = USD8.balanceOf(address(PM));
+        _run();
+        uint256 pmUsdcAfterSeed = USDC.balanceOf(address(PM));
+        PoolSwapTest router = new PoolSwapTest(PM);
+        address whale = makeAddr("whale");
+        deal(address(USDC), whale, 100_000e6);
+        vm.startPrank(whale);
+        USDC.approve(address(router), type(uint256).max);
+        PoolKey memory key = script.poolKey();
+        PoolSwapTest.TestSettings memory s = PoolSwapTest.TestSettings({takeClaims: false, settleUsingBurn: false});
+
+        // 1) 9,000 USDC: still inside 0.999-1.001 (the main range holds ~9,500 USD8).
+        router.swap(key, SwapParams(false, -int256(9_000e6), TickMath.MAX_SQRT_PRICE - 1), s, "");
+        uint256 got1 = USD8.balanceOf(whale);
+        (, int24 tick1,,) = PM.getSlot0(id);
+        emit log_named_decimal_uint("USD8 for first 9,000 USDC", got1, 18);
+        emit log_named_int("tick after", tick1);
+        assertGt(got1, 8_985e18, "under 0.2% worse than 1:1");
+        assertLe(tick1, -276314, "still inside the main range");
+
+        // 2) 700 more: uses up the main range and continues into the backstop at a worse price.
+        router.swap(key, SwapParams(false, -int256(700e6), TickMath.MAX_SQRT_PRICE - 1), s, "");
+        uint256 got2 = USD8.balanceOf(whale) - got1;
+        (, int24 tick2,,) = PM.getSlot0(id);
+        emit log_named_decimal_uint("USD8 for next 700 USDC", got2, 18);
+        emit log_named_int("tick after", tick2);
+        assertGt(tick2, -276314, "price now above the main range");
+        assertLt(tick2, -276122, "inside the backstop");
+        assertLt(got2, 700e18, "worse than 1:1");
+        assertGt(got2, 686e18, "slippage bounded by the backstop (<2%)");
+
+        // 3) 50,000 USDC: only the remaining ~300 USD8 can be bought. The swap stops there, the
+        //    whale keeps the rest of the USDC, and the recorded price jumps to the max tick.
+        uint256 usdcBefore = USDC.balanceOf(whale);
+        uint256 usd8Before = USD8.balanceOf(whale);
+        router.swap(key, SwapParams(false, -int256(50_000e6), TickMath.MAX_SQRT_PRICE - 1), s, "");
+        uint256 spent3 = usdcBefore - USDC.balanceOf(whale);
+        uint256 got3 = USD8.balanceOf(whale) - usd8Before;
+        (, int24 tick3,,) = PM.getSlot0(id);
+        emit log_named_decimal_uint("USDC actually spent of 50,000", spent3, 6);
+        emit log_named_decimal_uint("USD8 received", got3, 18);
+        emit log_named_int("tick after", tick3);
+        assertLt(spent3, 400e6, "only the backstop remainder was tradable");
+        assertLt(spent3, got3 / 1e12 * 103 / 100, "paid at most ~2% over 1:1 for it");
+        assertGt(tick3, -276122, "price beyond the backstop: no liquidity above");
+        assertApproxEqAbs(USD8.balanceOf(address(PM)) - pmUsd8Start, 0, 1e15, "pool holds no USD8 beyond dust");
+        assertApproxEqAbs(USDC.balanceOf(address(PM)) - pmUsdcAfterSeed, 10_000e6, 150e6, "~10k USDC paid in total");
+
+        // 4) Selling USD8 back fills first at the backstop's top (~1.02 USDC per USD8), so anyone
+        //    who mints at the Treasury for $1 earns ~2% restoring the pool, and the price returns.
+        USD8.approve(address(router), type(uint256).max);
+        usdcBefore = USDC.balanceOf(whale);
+        router.swap(key, SwapParams(true, -int256(100e18), TickMath.MIN_SQRT_PRICE + 1), s, "");
+        uint256 usdcFor100 = USDC.balanceOf(whale) - usdcBefore;
+        (, int24 tick4,,) = PM.getSlot0(id);
+        emit log_named_decimal_uint("USDC for selling 100 USD8 after the sweep", usdcFor100, 6);
+        emit log_named_int("tick after", tick4);
+        assertGt(usdcFor100, 101e6, "sold above $1.01");
+        assertLt(tick4, -276122, "price back inside the backstop");
+        vm.stopPrank();
+    }
 }
