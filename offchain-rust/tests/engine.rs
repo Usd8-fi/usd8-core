@@ -1332,3 +1332,56 @@ async fn late_rpc_failure_does_not_commit_checkpoint() {
     assert!(!path.exists());
     assert!(!lock_path.exists());
 }
+
+/// Golden settlement outputs for the current rule set. If this fails, settlement
+/// output changed for identical chain state: bump `CONFIG_VERSION`, record the
+/// rule change in `CONFIG_VERSIONS.md`, then re-pin these values.
+#[tokio::test]
+async fn settlement_rules_are_pinned_to_the_config_version() {
+    use sha3::{Digest, Keccak256};
+    assert_eq!(
+        usd8_settlement::config::CONFIG_VERSION,
+        "5.1.0",
+        "re-pin the golden outputs below for the new rule set"
+    );
+    // Everything a rule change can move: payouts, rows, root and the config commitment.
+    fn fingerprint(artifact: &Value) -> String {
+        for key in ["configHash", "root", "poolPayouts", "settlementInputRows"] {
+            assert!(!artifact[key].is_null(), "artifact lacks {key}");
+        }
+        let pinned = json!({
+            "configHash": artifact["configHash"],
+            "root": artifact["root"],
+            "poolPayouts": artifact["poolPayouts"],
+            "settlementInputHash": artifact["settlementInputHash"],
+            "settlementInputRows": artifact["settlementInputRows"],
+            "excludedPools": artifact["excludedPools"],
+        });
+        format!("0x{}", hex::encode(Keccak256::digest(pinned.to_string())))
+    }
+    let (rpc, config) = fixture();
+    let baseline = build_settlement(Arc::new(rpc), &config, 7u8.into(), ScoreMode::Raw)
+        .await
+        .unwrap();
+    let (mut rpc, _) = fixture();
+    let circular_config = add_second_pool(
+        &mut rpc,
+        INSURED,
+        "0x0000000000000000000000000000000000006003",
+        10_000,
+    );
+    let circular = build_settlement(Arc::new(rpc), &circular_config, 7u8.into(), ScoreMode::Raw)
+        .await
+        .unwrap();
+    assert_eq!(
+        [
+            fingerprint(&baseline.artifact(&config, false)),
+            fingerprint(&circular.artifact(&circular_config, false)),
+        ],
+        [
+            "0x8d06589323849010ebf520c3afa013de13f9570ae95948a2c0a4133c77e5959e",
+            "0x3274cd41b7101a837b7035869a512e4db7bc1e18978ff65bb1b11d15534a8e1c",
+        ],
+        "settlement output changed; bump CONFIG_VERSION and re-pin"
+    );
+}

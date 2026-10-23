@@ -180,6 +180,63 @@ def verify_attested_role_binding(statement: dict[str, Any], role_arn: str) -> No
         fail("KMS decrypt PCR3 does not match instance role ARN")
 
 
+LANE_FIELDS = (
+    "chainId", "network", "lambdaFunction", "jobBucket", "kmsKeyId",
+    "instanceRole", "instanceRoleArn", "instanceProfile", "lambdaRole",
+)
+LANE_IDENTITY_FIELDS = LANE_FIELDS[2:]
+
+
+def load_lanes(path: Optional[pathlib.Path] = None) -> list[dict[str, Any]]:
+    """The committed lane table. Every lane-owned resource must be unique across
+    lanes: with one shared image (one PCR0), IAM/KMS separation is what keeps the
+    test lane away from the production signer."""
+    lanes = load_json(path or pathlib.Path(__file__).resolve().parent / "lanes.json")
+    entries = lanes.get("lanes")
+    if lanes.get("schemaVersion") != 1 or not isinstance(entries, list):
+        fail("lanes.json is invalid")
+    if [(e.get("network"), e.get("chainId")) for e in entries if isinstance(e, dict)] != list(RELEASE_NETWORKS):
+        fail("lanes.json must list exactly the release networks in order")
+    for entry in entries:
+        if set(entry) != set(LANE_FIELDS):
+            fail("lanes.json entry has missing or unknown fields")
+        if not IAM_ROLE_ARN.fullmatch(entry["instanceRoleArn"]) or not entry["instanceRoleArn"].endswith(
+            "/" + entry["instanceRole"]
+        ):
+            fail("lanes.json instance role ARN is invalid")
+    for field in LANE_IDENTITY_FIELDS:
+        values = [str(entry[field]).lower() for entry in entries]
+        if len(set(values)) != len(values):
+            fail(f"lanes must not share {field}")
+    return entries
+
+
+def verify_lane_identity(aws: dict[str, Any], lanes: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
+    """A final manifest must deploy exactly its own lane's resources: the lane is
+    chosen by USD8_CHAIN_ID and every lane-owned field must equal the committed
+    table, so a resource copied from the other lane is rejected."""
+    lanes = load_lanes() if lanes is None else lanes
+    environment = aws["lambdaEnvironment"]
+    chain = str(environment.get("USD8_CHAIN_ID", ""))
+    matches = [lane for lane in lanes if str(lane["chainId"]) == chain]
+    if len(matches) != 1:
+        fail("Lambda USD8_CHAIN_ID does not name a lane")
+    lane = matches[0]
+    actual = {
+        "lambdaFunction": aws["lambdaFunction"],
+        "jobBucket": environment.get("USD8_JOB_BUCKET"),
+        "kmsKeyId": aws["kmsKeyId"],
+        "instanceRole": aws["instanceRole"],
+        "instanceRoleArn": aws["instanceRoleArn"],
+        "instanceProfile": environment.get("USD8_TEE_INSTANCE_PROFILE"),
+        "lambdaRole": aws["lambdaRole"],
+    }
+    for field, value in actual.items():
+        if value != lane[field]:
+            fail(f"{lane['network']} lane {field} does not match lanes.json")
+    return lane
+
+
 def verify_distinct_roles(aws: dict) -> None:
     roles = [aws.get(k + "Role") for k in ("instance", "lambda", "janitor")]
     if len(set(roles)) != 3:
@@ -452,6 +509,9 @@ def verify_reviewed_policies(manifest: dict[str, Any], paths: dict[str, pathlib.
                 statement["Condition"]["StringEqualsIgnoreCase"] = {
                     "kms:RecipientAttestation:ImageSha384": manifest["Measurements"]["PCR0"],
                     "kms:RecipientAttestation:PCR3": manifest["recipientAttestation"]["PCR3"],
+                }
+                statement["Condition"]["StringEquals"] = {
+                    "kms:EncryptionContext:chainId": str(env["USD8_CHAIN_ID"]),
                 }
                 if artifact == "instancePolicy":
                     statement["Resource"] = aws["kmsKeyId"]
@@ -998,6 +1058,7 @@ def verify(
         }
         if set(aws) != required_aws:
             fail("AWS release fields are incomplete or unknown")
+        verify_lane_identity(aws)
         verify_distinct_roles(aws)
         for kind in ("lambda", "janitor"):
             value = aws[kind + "TimeoutSeconds"]

@@ -78,10 +78,14 @@ fn assert_kms_role_separation(policy: &Value) {
             "Principal": {"AWS": "arn:aws:iam::919437049909:role/USD8TeeInstanceRole"},
             "Action": "kms:Decrypt",
             "Resource": "*",
-            "Condition": {"StringEqualsIgnoreCase": {
-                "kms:RecipientAttestation:ImageSha384": "03a117faac28842c59ef241ec504e9ecbc1034e16fea4311786fdc7e7766bb9198aa15a36a6abc975d5bf5e0a80bdbf0",
-                "kms:RecipientAttestation:PCR3": "1dc0aeefd8ca0b888ba8ed140ea3a1793eafd569a833d8b19a176e2a2cf8e95919561e4369d635546f97e1107c981c6b"
-            }}
+            "Condition": {
+                "StringEqualsIgnoreCase": {
+                    "kms:RecipientAttestation:ImageSha384": "03a117faac28842c59ef241ec504e9ecbc1034e16fea4311786fdc7e7766bb9198aa15a36a6abc975d5bf5e0a80bdbf0",
+                    "kms:RecipientAttestation:PCR3": "1dc0aeefd8ca0b888ba8ed140ea3a1793eafd569a833d8b19a176e2a2cf8e95919561e4369d635546f97e1107c981c6b"
+                },
+                // Decrypt is bound to the lane's chain via the encryption context.
+                "StringEquals": {"kms:EncryptionContext:chainId": "11155111"}
+            }
         }),
     ];
     for expected in expected {

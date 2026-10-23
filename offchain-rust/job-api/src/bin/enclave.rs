@@ -117,10 +117,10 @@ mod linux {
         AttestedDigestKind, CanonicalRequest, JOB_WIRE_SCHEMA_VERSION, JobPaths, JobWireRequest,
         MAX_ACCESS_KEY_ID_BYTES, MAX_ARTIFACT_BYTES, MAX_CIPHERTEXT_BYTES, MAX_RESULT_BYTES,
         MAX_SECRET_ACCESS_KEY_BYTES, MAX_SESSION_TOKEN_BYTES, MAX_WIRE_REQUEST_BYTES,
-        TerminalEnvelope, canonicalize_open_request, canonicalize_request, connect_proxy_port,
-        decrypt_kms_recipient_envelope, enclave_timeout_seconds, extract_attested_digest,
-        parse_kms_recipient_cms, read_frame_async, sign_digest, stored_request_is_live,
-        verify_job_request_binding, write_frame_async,
+        TerminalEnvelope, canonicalize_open_request, canonicalize_request, chain_requires_drpc_key,
+        connect_proxy_port, decrypt_kms_recipient_envelope, enclave_timeout_seconds,
+        extract_attested_digest, parse_kms_recipient_cms, read_frame_async, sign_digest,
+        stored_request_is_live, verify_job_request_binding, write_frame_async,
     };
     use zeroize::{Zeroize, Zeroizing};
 
@@ -128,6 +128,9 @@ mod linux {
     const PARENT_CID: u32 = 3;
     const JOB_PORT: u32 = 5000;
     static PROXY_STAGE: AtomicU8 = AtomicU8::new(0);
+    /// Chain of the job being processed, set once the request has validated. Zero
+    /// (unset) lets the CONNECT proxy reach KMS only, never any RPC.
+    static JOB_CHAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     fn enable_loopback() -> io::Result<()> {
         // Nitro Enclaves have no external network device, and their loopback
@@ -221,8 +224,10 @@ mod linux {
             base64::engine::general_purpose::STANDARD.decode(&request.signer_ciphertext_b64)?;
         let drpc =
             base64::engine::general_purpose::STANDARD.decode(&request.drpc_ciphertext_b64)?;
+        // A dRPC ciphertext is present exactly when the job's chain needs one.
+        let chain_id = request.stored_request.request.chain_id();
         if signer.is_empty()
-            || drpc.is_empty()
+            || drpc.is_empty() == chain_requires_drpc_key(chain_id)
             || signer.len() > MAX_CIPHERTEXT_BYTES
             || drpc.len() > MAX_CIPHERTEXT_BYTES
         {
@@ -265,6 +270,7 @@ mod linux {
         kms: &aws_sdk_kms::Client,
         ciphertext: &[u8],
         purpose: &str,
+        chain_id: &str,
         user_data: &[u8],
     ) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>), Error> {
         let private_key =
@@ -282,7 +288,11 @@ mod linux {
         let output = kms
             .decrypt()
             .ciphertext_blob(Blob::new(ciphertext))
+            // Each ciphertext is wrapped under its lane's chain ID, so a job on one
+            // chain can never decrypt another chain's signer or credential, even
+            // if a lane's IAM role or key policy were misconfigured.
             .encryption_context("purpose", purpose)
+            .encryption_context("chainId", chain_id)
             .recipient(recipient)
             .send()
             .await
@@ -343,7 +353,11 @@ mod linux {
                     request.extend_from_slice(&chunk[..read]);
                 }
                 PROXY_STAGE.fetch_max(2, Ordering::Relaxed);
-                let Some(parent_port) = connect_proxy_port(&request) else {
+                let job_chain = match JOB_CHAIN.load(Ordering::Acquire) {
+                    0 => None,
+                    chain => Some(chain),
+                };
+                let Some(parent_port) = connect_proxy_port(&request, job_chain) else {
                     return;
                 };
                 PROXY_STAGE.fetch_max(3, Ordering::Relaxed);
@@ -366,13 +380,15 @@ mod linux {
         }
     }
 
-    async fn compute(request: &JobWireRequest, drpc_key: &str) -> Result<serde_json::Value, Error> {
+    async fn compute(
+        request: &JobWireRequest,
+        drpc_key: Option<&str>,
+    ) -> Result<serde_json::Value, Error> {
         let request_timeout =
             Duration::from_secs(enclave_timeout_seconds(&request.stored_request.request));
-        // The network table decides whether the dRPC credential is forwarded; a
-        // keyless network never receives it.
+        // Keyless networks never receive a credential (none is decrypted for them).
         let chain_id = request.stored_request.request.chain_id();
-        let rpc_key = Some(drpc_key);
+        let rpc_key = drpc_key;
         match &request.stored_request.request {
             CanonicalRequest::Settlement(settlement) => {
                 let result = timeout(
@@ -416,6 +432,9 @@ mod linux {
     async fn process(request: &JobWireRequest) -> Result<TerminalEnvelope, Error> {
         let (mut signer_ciphertext, mut drpc_ciphertext) =
             validate(request).map_err(|_| "ENCLAVE_VALIDATE_FAILED")?;
+        let chain_id = request.stored_request.request.chain_id();
+        JOB_CHAIN.store(chain_id, Ordering::Release);
+        let chain_context = chain_id.to_string();
         let credentials = Credentials::new(
             request.access_key_id.clone(),
             request.secret_access_key.clone(),
@@ -452,16 +471,27 @@ mod linux {
             b"USD8_TEE_DRPC_V1\0",
             &[request.stored_request.job_id.as_bytes(), &canonical_request],
         );
-        let (drpc_plaintext, _) =
-            recipient_decrypt(&kms, &drpc_ciphertext, "usd8-tee-drpc-v1", &job_binding).await?;
-        drpc_ciphertext.zeroize();
-        let drpc_text =
-            std::str::from_utf8(drpc_plaintext.as_slice()).map_err(|_| "invalid dRPC key")?;
-        let drpc_key = Zeroizing::new(drpc_text.to_owned());
-        if drpc_key.is_empty() || drpc_key.len() > 512 || drpc_key.contains('\0') {
-            return Err("invalid dRPC key".into());
-        }
-        let artifact = compute(request, &drpc_key).await?;
+        let drpc_key = if drpc_ciphertext.is_empty() {
+            None
+        } else {
+            let (drpc_plaintext, _) = recipient_decrypt(
+                &kms,
+                &drpc_ciphertext,
+                "usd8-tee-drpc-v1",
+                &chain_context,
+                &job_binding,
+            )
+            .await?;
+            drpc_ciphertext.zeroize();
+            let drpc_text =
+                std::str::from_utf8(drpc_plaintext.as_slice()).map_err(|_| "invalid dRPC key")?;
+            let drpc_key = Zeroizing::new(drpc_text.to_owned());
+            if drpc_key.is_empty() || drpc_key.len() > 512 || drpc_key.contains('\0') {
+                return Err("invalid dRPC key".into());
+            }
+            Some(drpc_key)
+        };
+        let artifact = compute(request, drpc_key.as_deref().map(String::as_str)).await?;
         let expected_kind = match &request.stored_request.request {
             CanonicalRequest::Settlement(_) => AttestedDigestKind::Settlement,
             CanonicalRequest::Open(_) => AttestedDigestKind::IncidentOpen,
@@ -480,6 +510,7 @@ mod linux {
             &kms,
             &signer_ciphertext,
             "usd8-tee-signer-v1",
+            &chain_context,
             &signer_binding,
         )
         .await

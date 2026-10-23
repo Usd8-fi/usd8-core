@@ -51,6 +51,9 @@ pub struct RpcRelay {
     pub chain_id: u64,
     pub authority: &'static str,
     pub port: u32,
+    /// Whether this chain's RPC needs the dRPC credential. Keyless chains never
+    /// receive, fetch or decrypt it.
+    pub requires_drpc_key: bool,
 }
 
 pub const KMS_RELAY_AUTHORITY: &str = "kms.eu-central-1.amazonaws.com:443";
@@ -60,17 +63,30 @@ pub const RPC_RELAYS: [RpcRelay; 2] = [
         chain_id: 1,
         authority: "lb.drpc.org:443",
         port: 9002,
+        requires_drpc_key: true,
     },
     RpcRelay {
         chain_id: 11_155_111,
         authority: "rpc.sepolia.ethpandaops.io:443",
         port: 9003,
+        requires_drpc_key: false,
     },
 ];
 
+/// The relay for a chain served by this release, or `None`.
+pub fn rpc_relay(chain_id: u64) -> Option<&'static RpcRelay> {
+    RPC_RELAYS.iter().find(|relay| relay.chain_id == chain_id)
+}
+
 /// True only for chains served by this release.
 pub fn is_supported_chain(chain_id: u64) -> bool {
-    RPC_RELAYS.iter().any(|relay| relay.chain_id == chain_id)
+    rpc_relay(chain_id).is_some()
+}
+
+/// True when jobs on `chain_id` need the dRPC credential. Unsupported chains are
+/// rejected elsewhere; here they conservatively report `false`.
+pub fn chain_requires_drpc_key(chain_id: u64) -> bool {
+    rpc_relay(chain_id).is_some_and(|relay| relay.requires_drpc_key)
 }
 
 type HmacSha256 = Hmac<Sha256>;
@@ -115,7 +131,10 @@ pub enum WireError {
     InvalidJson,
 }
 
-pub fn connect_proxy_port(request: &[u8]) -> Option<u32> {
+/// Maps an in-enclave CONNECT request to its parent relay port. KMS is always
+/// reachable; an RPC authority only for the chain of the job being processed
+/// (`job_chain`), so a job can never egress to another chain's RPC.
+pub fn connect_proxy_port(request: &[u8], job_chain: Option<u64>) -> Option<u32> {
     if request.len() > 4096 || !request.ends_with(b"\r\n\r\n") {
         return None;
     }
@@ -125,10 +144,8 @@ pub fn connect_proxy_port(request: &[u8]) -> Option<u32> {
     if allowed(KMS_RELAY_AUTHORITY) {
         return Some(KMS_RELAY_PORT);
     }
-    RPC_RELAYS
-        .iter()
-        .find(|relay| allowed(relay.authority))
-        .map(|relay| relay.port)
+    let relay = rpc_relay(job_chain?)?;
+    allowed(relay.authority).then_some(relay.port)
 }
 
 pub async fn write_frame_async<W: tokio::io::AsyncWrite + Unpin, T: Serialize>(
@@ -632,7 +649,8 @@ impl LaunchTemplate {
         let terminal_path = format!("/terminal/{job_id}.json");
         if !valid_capability_url(&capabilities.request_get_url)
             || !valid_capability_url(&capabilities.signer_get_url)
-            || !valid_capability_url(&capabilities.drpc_get_url)
+            || !(capabilities.drpc_get_url.is_empty()
+                || valid_capability_url(&capabilities.drpc_get_url))
             || !valid_capability_url(&capabilities.terminal_put_url)
             || !capabilities.request_get_url.contains(&request_path)
             || !capabilities.terminal_put_url.contains(&terminal_path)

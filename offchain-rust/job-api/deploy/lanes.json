@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "lanes": [
+    {
+      "chainId": 1,
+      "network": "mainnet",
+      "lambdaFunction": "usd8-tee-job-api-mainnet",
+      "jobBucket": "usd8-tee-jobs-mainnet-919437049909-eu-central-1",
+      "kmsKeyId": "arn:aws:kms:eu-central-1:919437049909:key/f613f086-180d-46fa-8b65-c1af6d29f426",
+      "instanceRole": "USD8TeeMainnetInstanceRole",
+      "instanceRoleArn": "arn:aws:iam::919437049909:role/USD8TeeMainnetInstanceRole",
+      "instanceProfile": "USD8TeeMainnetInstanceProfile",
+      "lambdaRole": "USD8TeeMainnetLambdaRole"
+    },
+    {
+      "chainId": 11155111,
+      "network": "sepolia",
+      "lambdaFunction": "usd8-tee-job-api",
+      "jobBucket": "usd8-tee-jobs-919437049909-eu-central-1",
+      "kmsKeyId": "arn:aws:kms:eu-central-1:919437049909:key/bd78a8b3-f328-4596-9c59-87e70489831c",
+      "instanceRole": "USD8TeeInstanceRole",
+      "instanceRoleArn": "arn:aws:iam::919437049909:role/USD8TeeInstanceRole",
+      "instanceProfile": "USD8TeeInstanceProfile",
+      "lambdaRole": "USD8TeeLambdaRole"
+    }
+  ]
+}

@@ -77,20 +77,24 @@ RELEASE="$STAGE/release"
 mkdir "$RELEASE"
 cp -a "$BUILD_DIR/." "$RELEASE/"
 
-jq --arg roleArn "$INSTANCE_ROLE_ARN" --arg pcr3 "$PCR3" '
+# Decrypt is also bound to the lane's chain through the KMS encryption context,
+# so this key never serves a job for another chain even if roles were mixed up.
+jq --arg roleArn "$INSTANCE_ROLE_ARN" --arg pcr3 "$PCR3" --arg chainId "$CHAIN_ID" '
   .Statement |= map(
     if .Sid == "AttestedEnclaveDecryptOnly"
     then .Principal.AWS = $roleArn |
-      .Condition.StringEqualsIgnoreCase["kms:RecipientAttestation:PCR3"] = $pcr3
+      .Condition.StringEqualsIgnoreCase["kms:RecipientAttestation:PCR3"] = $pcr3 |
+      .Condition.StringEquals = {"kms:EncryptionContext:chainId": $chainId}
     else . end
   )
 ' "$RELEASE/kms-key-policy.json" > "$RELEASE/kms-key-policy.json.tmp"
 mv "$RELEASE/kms-key-policy.json.tmp" "$RELEASE/kms-key-policy.json"
-jq --arg pcr3 "$PCR3" --arg kmsKeyArn "$KMS_KEY_ARN" '
+jq --arg pcr3 "$PCR3" --arg kmsKeyArn "$KMS_KEY_ARN" --arg chainId "$CHAIN_ID" '
   .Statement |= map(
     if .Sid == "AttestedDecryptOnly"
     then .Resource = $kmsKeyArn |
-      .Condition.StringEqualsIgnoreCase["kms:RecipientAttestation:PCR3"] = $pcr3
+      .Condition.StringEqualsIgnoreCase["kms:RecipientAttestation:PCR3"] = $pcr3 |
+      .Condition.StringEquals = {"kms:EncryptionContext:chainId": $chainId}
     else . end
   )
 ' "$RELEASE/instance-role-policy.json" > "$RELEASE/instance-role-policy.json.tmp"

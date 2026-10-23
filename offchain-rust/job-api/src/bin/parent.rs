@@ -26,7 +26,7 @@ mod linux {
         JOB_WIRE_SCHEMA_VERSION, JobPaths, JobWireRequest, KMS_RELAY_AUTHORITY, KMS_RELAY_PORT,
         MAX_CIPHERTEXT_BYTES, MAX_RESULT_BYTES, MAX_STORED_REQUEST_BYTES, MAX_WIRE_REQUEST_BYTES,
         RPC_RELAYS, STORED_REQUEST_SCHEMA_VERSION, StoredRequest, TerminalEnvelope,
-        parent_timeout_seconds, read_frame_async, write_frame_async,
+        chain_requires_drpc_key, parent_timeout_seconds, read_frame_async, write_frame_async,
     };
 
     type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -54,7 +54,7 @@ mod linux {
                 eif_sha256: env::var("USD8_EIF_SHA256")?.to_ascii_lowercase(),
                 request_get_url: capability_url("USD8_REQUEST_GET_URL_HEX")?,
                 signer_get_url: capability_url("USD8_SIGNER_GET_URL_HEX")?,
-                drpc_get_url: capability_url("USD8_DRPC_GET_URL_HEX")?,
+                drpc_get_url: optional_capability_url("USD8_DRPC_GET_URL_HEX")?,
                 terminal_put_url: capability_url("USD8_TERMINAL_PUT_URL_HEX")?,
             };
             JobPaths::new(&value.job_id)?;
@@ -81,6 +81,14 @@ mod linux {
             return Err("invalid worker capability".into());
         }
         Ok(value)
+    }
+
+    /// Empty for keyless chains (no dRPC capability is issued); otherwise a URL.
+    fn optional_capability_url(name: &str) -> Result<String, Error> {
+        if env::var(name)?.is_empty() {
+            return Ok(String::new());
+        }
+        capability_url(name)
     }
 
     fn verify_eif(path: &str, expected: &str) -> Result<(), Error> {
@@ -176,7 +184,14 @@ mod linux {
             return Err("stored request binding mismatch".into());
         }
         let signer = get_capability(client, &config.signer_get_url, MAX_CIPHERTEXT_BYTES).await?;
-        let drpc = get_capability(client, &config.drpc_get_url, MAX_CIPHERTEXT_BYTES).await?;
+        if chain_requires_drpc_key(request.request.chain_id()) == config.drpc_get_url.is_empty() {
+            return Err("dRPC capability does not match the job chain".into());
+        }
+        let drpc = if config.drpc_get_url.is_empty() {
+            Vec::new()
+        } else {
+            get_capability(client, &config.drpc_get_url, MAX_CIPHERTEXT_BYTES).await?
+        };
         let provider = sdk
             .credentials_provider()
             .ok_or("AWS credentials unavailable")?;

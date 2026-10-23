@@ -35,8 +35,11 @@ use usd8_tee_job_api::{
 const MAX_REQUEST_BYTES: usize = 4096;
 const CAPABILITY_BOOT_MARGIN_SECONDS: u64 = 900;
 const MAX_S3_PRESIGN_TTL_SECONDS: u64 = 604_800;
-const SIGNER_OBJECT: &str = "secrets/signer.bin";
-const DRPC_OBJECT: &str = "secrets/drpc.bin";
+// v2 ciphertexts are wrapped under `purpose` + `chainId`. The v1 objects stay in
+// place for the previous image (purpose-only context) until promotion completes,
+// so an alias rollback keeps working.
+const SIGNER_OBJECT: &str = "secrets/signer-v2.bin";
+const DRPC_OBJECT: &str = "secrets/drpc-v2.bin";
 const PRECHECK_TIMEOUT_SECONDS: u64 = 24;
 
 fn create_conflict_read_limit(key: &str) -> usize {
@@ -446,7 +449,13 @@ impl Ec2Launcher {
         Ok(WorkerCapabilities {
             request_get_url: self.presign_get(&paths.request).await?,
             signer_get_url: self.presign_get(SIGNER_OBJECT).await?,
-            drpc_get_url: self.presign_get(DRPC_OBJECT).await?,
+            // Keyless chains never receive a dRPC capability, so their lane needs
+            // no dRPC ciphertext at all.
+            drpc_get_url: if usd8_tee_job_api::chain_requires_drpc_key(configured_chain_id()) {
+                self.presign_get(DRPC_OBJECT).await?
+            } else {
+                String::new()
+            },
             terminal_put_url: self.presign_terminal_put(&paths.terminal).await?,
         })
     }

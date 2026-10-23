@@ -71,3 +71,29 @@ fn bootstrap_rejects_invalid_region_job_id_and_capability_urls() {
         ServiceError::InvalidRequest
     );
 }
+
+#[test]
+fn keyless_chain_bootstrap_carries_an_empty_drpc_capability_only() {
+    let job_id = "a".repeat(64);
+    let template = LaunchTemplate::new("eu-central-1").unwrap();
+    let mut caps = capabilities(&job_id);
+    caps.drpc_get_url = String::new();
+    let script = template.user_data(&job_id, &caps).unwrap();
+    assert!(script.contains("USD8_DRPC_GET_URL_HEX=\n"));
+    assert!(!script.contains(&hex::encode(
+        "https://jobs.example/secrets/drpc.bin?sig=drpc"
+    )));
+    // Only the dRPC capability may be empty.
+    for field in 0..3 {
+        let mut caps = capabilities(&job_id);
+        match field {
+            0 => caps.request_get_url.clear(),
+            1 => caps.signer_get_url.clear(),
+            _ => caps.terminal_put_url.clear(),
+        }
+        assert_eq!(
+            template.user_data(&job_id, &caps).unwrap_err(),
+            ServiceError::InvalidRequest
+        );
+    }
+}

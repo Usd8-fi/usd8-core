@@ -4,7 +4,13 @@ use sha3::{Digest, Keccak256};
 use std::collections::BTreeMap;
 use thiserror::Error;
 
-pub const CONFIG_VERSION: &str = "5.0.0";
+/// Settlement rule-set version, committed into every artifact's `configHash`.
+/// Bump it whenever settlement output for the same chain state can change; see
+/// `CONFIG_VERSIONS.md`. `tests/engine.rs` pins golden outputs to this value.
+///
+/// 5.1.0: cover pools whose asset is the insured token are excluded from the
+/// incident budget (zero balance, kept in the arrays for snapshot parity).
+pub const CONFIG_VERSION: &str = "5.1.0";
 pub const MAX_LOG_RANGE: u64 = 1_000;
 pub const LOG_RESULT_CAP: usize = 1_000;
 pub const MAX_LOG_RESULT_CAP: u64 = LOG_RESULT_CAP as u64;

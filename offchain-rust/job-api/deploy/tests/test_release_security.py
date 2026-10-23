@@ -13,7 +13,7 @@ def manifest():
             "recipientAttestation": {"PCR3": V.pcr3_for_role_arn("arn:aws:iam::919437049909:role/USD8TeeInstanceRole")},
             "aws": {
                 "region": "eu-central-1", "amiId": "ami-123456789abcdef01",
-                "kmsKeyId": "arn:aws:kms:eu-central-1:919437049909:key/11111111-2222-3333-4444-555555555555",
+                "kmsKeyId": "arn:aws:kms:eu-central-1:919437049909:key/bd78a8b3-f328-4596-9c59-87e70489831c",
                 "instanceRole": "USD8TeeInstanceRole", "instanceRoleArn": "arn:aws:iam::919437049909:role/USD8TeeInstanceRole",
                 "instancePolicyName": "InstancePolicy", "lambdaRole": "USD8TeeLambdaRole",
                 "lambdaPolicyName": "LambdaPolicy", "janitorRole": "JanitorRole", "janitorPolicyName": "JanitorPolicy",
@@ -22,7 +22,8 @@ def manifest():
                     "USD8_TEE_AMI_ID": "ami-123456789abcdef01", "USD8_TEE_INSTANCE_TYPE": "c6i.xlarge",
                     "USD8_TEE_INSTANCE_PROFILE": "USD8TeeInstanceProfile",
                     "USD8_TEE_SUBNET_ID": "subnet-0d42339eecdaddbaa",
-                    "USD8_TEE_SECURITY_GROUP_ID": "sg-0d93490bebb3d2251"}}}
+                    "USD8_TEE_SECURITY_GROUP_ID": "sg-0d93490bebb3d2251",
+                    "USD8_CHAIN_ID": "11155111"}}}
 
 
 def score_descriptor():
@@ -58,6 +59,7 @@ class ReleaseSecurityTest(unittest.TestCase):
                     s["Condition"]["StringEqualsIgnoreCase"] = {
                         "kms:RecipientAttestation:ImageSha384": m["Measurements"]["PCR0"],
                         "kms:RecipientAttestation:PCR3": m["recipientAttestation"]["PCR3"]}
+                    s["Condition"]["StringEquals"] = {"kms:EncryptionContext:chainId": "11155111"}
                     if kind == "instancePolicy":
                         s["Resource"] = m["aws"]["kmsKeyId"]
                 if s.get("Sid") == "LaunchTaggedWorkers":
@@ -397,3 +399,53 @@ class ReleaseSecurityTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LaneIdentityTest(unittest.TestCase):
+    def test_committed_lanes_are_disjoint_and_cover_each_release_network(self):
+        lanes = V.load_lanes()
+        self.assertEqual([(l["network"], l["chainId"]) for l in lanes], list(V.RELEASE_NETWORKS))
+
+    def test_final_manifest_must_use_exactly_its_own_lane(self):
+        aws = manifest()["aws"]
+        self.assertEqual(V.verify_lane_identity(aws)["network"], "sepolia")
+        mainnet = next(l for l in V.load_lanes() if l["chainId"] == 1)
+        # Copy-paste of any single mainnet resource into the Sepolia lane is refused.
+        for field, path in (
+            ("instanceRoleArn", ("instanceRoleArn",)),
+            ("instanceRole", ("instanceRole",)),
+            ("kmsKeyId", ("kmsKeyId",)),
+            ("lambdaFunction", ("lambdaFunction",)),
+            ("lambdaRole", ("lambdaRole",)),
+            ("jobBucket", ("lambdaEnvironment", "USD8_JOB_BUCKET")),
+            ("instanceProfile", ("lambdaEnvironment", "USD8_TEE_INSTANCE_PROFILE")),
+        ):
+            mixed = json.loads(json.dumps(aws))
+            target = mixed
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = mainnet[field]
+            with self.subTest(field=field), self.assertRaises(SystemExit):
+                V.verify_lane_identity(mixed)
+        # Pointing the Sepolia lane at chain 1 makes every Sepolia resource a mismatch.
+        relabelled = json.loads(json.dumps(aws))
+        relabelled["lambdaEnvironment"]["USD8_CHAIN_ID"] = "1"
+        with self.assertRaises(SystemExit):
+            V.verify_lane_identity(relabelled)
+        relabelled["lambdaEnvironment"]["USD8_CHAIN_ID"] = "5"
+        with self.assertRaises(SystemExit):
+            V.verify_lane_identity(relabelled)
+
+    def test_shared_lane_resources_are_rejected(self):
+        import tempfile
+        lanes = json.loads((V.pathlib.Path(V.__file__).parent / "lanes.json").read_text())
+        for field in V.LANE_IDENTITY_FIELDS:
+            mixed = json.loads(json.dumps(lanes))
+            mixed["lanes"][1][field] = mixed["lanes"][0][field]
+            if field == "instanceRoleArn":
+                mixed["lanes"][1]["instanceRole"] = mixed["lanes"][0]["instanceRole"]
+            with tempfile.NamedTemporaryFile("w", suffix=".json") as handle:
+                handle.write(json.dumps(mixed))
+                handle.flush()
+                with self.subTest(field=field), self.assertRaises(SystemExit):
+                    V.load_lanes(V.pathlib.Path(handle.name))
