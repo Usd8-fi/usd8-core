@@ -5,6 +5,7 @@ use crate::checkpoint::CheckpointError;
 use crate::config::BootstrapConfig;
 use crate::engine::{ScoreMode, SettlementRun, build_settlement, settlement_config_from_registry};
 use crate::incident_open::build_incident_open;
+use crate::network::network_for_chain;
 use crate::rpc::{HttpRpc, RpcError};
 use crate::tee::fresh_nitro_attestation;
 use num_bigint::BigUint;
@@ -134,6 +135,24 @@ fn rpc(
     }
 }
 
+/// Resolves the compiled-in endpoint for `chain_id` and the credential it may
+/// receive. The dRPC key is forwarded only to networks whose policy requires it,
+/// so a keyless network can never be handed the provider credential.
+fn network_rpc(
+    chain_id: u64,
+    drpc_key: Option<&str>,
+    proxy_url: Option<&str>,
+) -> Result<HttpRpc, AttestedRuntimeError> {
+    let network = network_for_chain(chain_id)
+        .ok_or_else(|| failure("UNSUPPORTED_CHAIN", format!("chain {chain_id}")))?;
+    let key = if network.requires_drpc_key {
+        Some(drpc_key.ok_or_else(|| failure("RPC_KEY_MISSING", network.name))?)
+    } else {
+        None
+    };
+    rpc(network.rpc_url, key, proxy_url).map_err(|error| failure("RPC_INIT_FAILED", error))
+}
+
 fn attach_attestation(
     mut artifact: Value,
     digest: &str,
@@ -181,22 +200,19 @@ fn settlement_artifact_available(is_unsettled: bool, root_matches: bool) -> bool
 }
 
 pub async fn settlement_artifact(
-    rpc_url: &str,
+    chain_id: u64,
     drpc_key: Option<&str>,
     registry: &str,
     incident_id: &str,
     score_mode: ScoreMode,
     options: AttestedRuntimeOptions<'_>,
 ) -> Result<Value, AttestedRuntimeError> {
-    let rpc = Arc::new(
-        rpc(rpc_url, drpc_key, options.proxy_url)
-            .map_err(|error| failure("SETTLEMENT_RPC_INIT_FAILED", error))?,
-    );
+    let rpc = Arc::new(network_rpc(chain_id, drpc_key, options.proxy_url)?);
     let incident_id = BigUint::from_str(incident_id)
         .map_err(|_| failure("SETTLEMENT_INPUT_INVALID", "invalid incident ID"))?;
     let registry = Address::from_str(registry)
         .map_err(|_| failure("SETTLEMENT_INPUT_INVALID", "invalid Registry address"))?;
-    let config = settlement_config_from_registry(rpc.as_ref(), registry, &incident_id)
+    let config = settlement_config_from_registry(rpc.as_ref(), chain_id, registry, &incident_id)
         .await
         .map_err(|error| settlement_engine_failure(SettlementStage::Config, error))?;
     let run = build_settlement(rpc, &config, incident_id, score_mode)
@@ -217,16 +233,17 @@ pub async fn settlement_artifact(
 }
 
 pub async fn incident_open_artifact(
-    rpc_url: &str,
+    chain_id: u64,
     drpc_key: Option<&str>,
     registry: &str,
     insured_token: &str,
     expected_signer: &str,
     options: AttestedRuntimeOptions<'_>,
 ) -> Result<Value, AttestedRuntimeError> {
-    let rpc = rpc(rpc_url, drpc_key, options.proxy_url).map_err(fail)?;
+    let rpc = network_rpc(chain_id, drpc_key, options.proxy_url)?;
     let authorization = build_incident_open(
         &rpc,
+        chain_id,
         address(registry)?,
         address(insured_token)?,
         address(expected_signer)?,

@@ -26,8 +26,8 @@ class CiToolchainTest(unittest.TestCase):
         ):
             self.assertIn(command, job_api_section)
         self.assertIn('cd "$ROOT/score-api"', script)
-        for command in ("cargo +1.94.1 fmt --check", "cargo +1.94.1 test --locked --all-targets --features lambda,sepolia",
-                        "cargo +1.94.1 clippy --locked --all-targets --features lambda,sepolia -- -D warnings",
+        for command in ("cargo +1.94.1 fmt --check", "cargo +1.94.1 test --locked --all-targets --features lambda",
+                        "cargo +1.94.1 clippy --locked --all-targets --features lambda -- -D warnings",
                         'python3 "$ROOT/job-api/deploy/audit-dependencies.py"', "python3 -m unittest discover"):
             self.assertIn(command, script)
         self.assertIn('cd "$ROOT/score-core"', script)
@@ -80,8 +80,8 @@ class CiToolchainTest(unittest.TestCase):
                     "GIT_CONFIG_GLOBAL": os.devnull,
                     "GIT_CONFIG_SYSTEM": os.devnull,
                     "REGISTRY": registry,
-                    "EXPECTED_SIGNER": "0x2222222222222222222222222222222222222222",
-                    "NETWORK": "sepolia",
+                    "EXPECTED_SIGNER_MAINNET": "0x2222222222222222222222222222222222222222",
+                    "EXPECTED_SIGNER_SEPOLIA": "0x3333333333333333333333333333333333333333",
                     "OUT_DIR": str(out),
                     "GATE_CAPTURE": str(capture),
                 }

@@ -156,7 +156,7 @@ Rust dependency. The reviewed lockfile separately updates `h2` from `0.4.15` to 
 compare the final lockfile diff when reviewing release documentation.
 
 ```bash
-cargo +1.94.1 test --locked --manifest-path offchain-rust/score-api/Cargo.toml --features lambda,sepolia --all-targets
+cargo +1.94.1 test --locked --manifest-path offchain-rust/score-api/Cargo.toml --features lambda --all-targets
 ```
 
 For the local conditional-operation suite, install/run an emulator outside the repository
@@ -168,9 +168,9 @@ node -e 'require("/tmp/usd8-f03-dynamodb/node_modules/dynalite")({createTableMs:
 ```
 
 ```bash
-USD8_TEST_DYNAMODB_ENDPOINT=http://127.0.0.1:18473 cargo +1.94.1 test --locked --manifest-path offchain-rust/score-api/Cargo.toml --features lambda,sepolia --all-targets -- --include-ignored
-cargo +1.94.1 clippy --locked --manifest-path offchain-rust/score-api/Cargo.toml --features lambda,sepolia --all-targets -- -D warnings
-cargo +1.94.1 zigbuild --locked --manifest-path offchain-rust/score-api/Cargo.toml --features lambda,sepolia --bin usd8-score-lambda --target x86_64-unknown-linux-gnu
+USD8_TEST_DYNAMODB_ENDPOINT=http://127.0.0.1:18473 cargo +1.94.1 test --locked --manifest-path offchain-rust/score-api/Cargo.toml --features lambda --all-targets -- --include-ignored
+cargo +1.94.1 clippy --locked --manifest-path offchain-rust/score-api/Cargo.toml --features lambda --all-targets -- -D warnings
+cargo +1.94.1 zigbuild --locked --manifest-path offchain-rust/score-api/Cargo.toml --features lambda --bin usd8-score-lambda --target x86_64-unknown-linux-gnu
 ```
 
 The emulator uses only explicit dummy credentials and process/sequence-isolated test tables. It

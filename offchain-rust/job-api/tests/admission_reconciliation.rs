@@ -140,6 +140,7 @@ impl InstanceLauncher for FakeLauncher {
 fn app(store: Arc<FakeStore>, launcher: Arc<FakeLauncher>) -> App<FakeStore, FakeLauncher> {
     App::new(
         AppConfig {
+            chain_id: 1,
             registry: REGISTRY.into(),
             defi_insurance: DEFI_INSURANCE.into(),
             job_secret: b"0123456789abcdef0123456789abcdef".to_vec(),

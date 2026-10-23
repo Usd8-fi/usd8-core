@@ -94,8 +94,14 @@ async fn topology(arguments: &[String]) -> Result<Value, Box<dyn std::error::Err
     }
 
     // These are the exact configuration and topology functions used by build_settlement.
-    let config =
-        derive_bootstrap_config_at(&rpc, registry, expected_insurance, pinned_block).await?;
+    let config = derive_bootstrap_config_at(
+        &rpc,
+        chain_id(&rpc).await?,
+        registry,
+        expected_insurance,
+        pinned_block,
+    )
+    .await?;
     let incident = incident_config_at(&rpc, &config, insured_token, pinned_block).await?;
     let topology = pools_at(&rpc, &config, pinned_block).await?;
     let mut ordered_pools = Vec::with_capacity(topology.assets.len());
@@ -254,9 +260,14 @@ async fn planned_benchmark(arguments: &[String]) -> Result<Value, Box<dyn std::e
     if actual_insurance != expected_insurance {
         return Err(invalid("Registry DefiInsurance does not match expected address").into());
     }
-    let config =
-        derive_bootstrap_config_at(rpc.as_ref(), registry, expected_insurance, reference_block)
-            .await?;
+    let config = derive_bootstrap_config_at(
+        rpc.as_ref(),
+        chain_id(rpc.as_ref()).await?,
+        registry,
+        expected_insurance,
+        reference_block,
+    )
+    .await?;
     let incident =
         incident_config_at(rpc.as_ref(), &config, insured_token, reference_block).await?;
     let score_cutoff_block = reference_block

@@ -5,32 +5,30 @@ set -euo pipefail
   echo 'CARGO_TARGET_DIR must be unset or empty; release artifacts use archive-local targets' >&2; exit 2;
 }
 
-EXPECTED_SIGNER=${EXPECTED_SIGNER:?set EXPECTED_SIGNER}
-NETWORK=${NETWORK:?set NETWORK to mainnet or sepolia}
+# One release serves every chain in the compiled-in network table (mainnet and
+# Sepolia). Each chain keeps its own signer; both are measured into the EIF.
+[[ -z "${NETWORK:-}" && -z "${EXPECTED_SIGNER:-}" ]] || {
+  echo 'NETWORK/EXPECTED_SIGNER are obsolete: one release serves all networks; set EXPECTED_SIGNER_MAINNET and EXPECTED_SIGNER_SEPOLIA' >&2; exit 2;
+}
+EXPECTED_SIGNER_MAINNET=${EXPECTED_SIGNER_MAINNET:?set EXPECTED_SIGNER_MAINNET}
+EXPECTED_SIGNER_SEPOLIA=${EXPECTED_SIGNER_SEPOLIA:?set EXPECTED_SIGNER_SEPOLIA}
 REGISTRY=${REGISTRY:?set REGISTRY}
 OUT=${OUT_DIR:?set OUT_DIR to a new release-build directory}
-[[ "$EXPECTED_SIGNER" =~ ^0x[0-9a-fA-F]{40}$ ]] || {
-  echo 'EXPECTED_SIGNER must be a 20-byte 0x hex address' >&2; exit 2;
+for SIGNER in "$EXPECTED_SIGNER_MAINNET" "$EXPECTED_SIGNER_SEPOLIA"; do
+  [[ "$SIGNER" =~ ^0x[0-9a-fA-F]{40}$ && "$SIGNER" != 0x0000000000000000000000000000000000000000 ]] || {
+    echo 'expected signers must be nonzero 20-byte 0x hex addresses' >&2; exit 2;
+  }
+done
+shopt -s nocasematch
+[[ "$EXPECTED_SIGNER_MAINNET" != "$EXPECTED_SIGNER_SEPOLIA" ]] || {
+  echo 'mainnet and Sepolia must use distinct signers' >&2; exit 2;
 }
+shopt -u nocasematch
 [[ "$REGISTRY" =~ ^0x[0-9a-fA-F]{40}$ && "$REGISTRY" != 0x0000000000000000000000000000000000000000 ]] || {
   echo 'REGISTRY must be a nonzero 20-byte 0x hex address' >&2; exit 2;
 }
-# The network is a compile-time feature: one release serves exactly one chain.
-case "$NETWORK" in
-  mainnet)
-    ROOT_FEATURES=()
-    JOB_FEATURES=worker,parent
-    LAMBDA_FEATURES=lambda,janitor
-    CHAIN_ID=1
-    ;;
-  sepolia)
-    ROOT_FEATURES=(--features sepolia)
-    JOB_FEATURES=worker,parent,sepolia
-    LAMBDA_FEATURES=lambda,janitor,sepolia
-    CHAIN_ID=11155111
-    ;;
-  *) echo 'NETWORK must be mainnet or sepolia' >&2; exit 2 ;;
-esac
+JOB_FEATURES=worker,parent
+LAMBDA_FEATURES=lambda,janitor
 WORKTREE_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 REPO_ROOT=$(git -C "$WORKTREE_ROOT" rev-parse --show-toplevel)
 export RUSTUP_TOOLCHAIN=1.94.1
@@ -83,8 +81,7 @@ BASE_IMAGE=$(sed -n 's/^FROM //p' "$ROOT/job-api/deploy/Dockerfile.enclave")
 [[ "$BASE_IMAGE" =~ @sha256:[0-9a-f]{64}$ ]] || { echo 'enclave base image must be digest-pinned' >&2; exit 1; }
 
 cd "$ROOT"
-CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-1} cargo build --release --locked \
-  ${ROOT_FEATURES[@]+"${ROOT_FEATURES[@]}"} --bin usd8-settlement
+CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-1} cargo build --release --locked --bin usd8-settlement
 cd job-api
 USD8_REGISTRY="$REGISTRY" CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-1} cargo build --release --locked \
   --features "$JOB_FEATURES" --bin usd8-tee-enclave --bin usd8-tee-parent
@@ -93,7 +90,9 @@ CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-1} cargo build --release --locked \
 
 install -m 0555 target/release/usd8-tee-enclave "$CONTEXT/usd8-tee-enclave"
 install -m 0444 deploy/Dockerfile.enclave "$CONTEXT/Dockerfile"
-docker build --pull=false --build-arg "EXPECTED_SIGNER=$EXPECTED_SIGNER" \
+docker build --pull=false \
+  --build-arg "EXPECTED_SIGNER_MAINNET=$EXPECTED_SIGNER_MAINNET" \
+  --build-arg "EXPECTED_SIGNER_SEPOLIA=$EXPECTED_SIGNER_SEPOLIA" \
   -t usd8-tee-enclave:release "$CONTEXT"
 nitro-cli build-enclave --docker-uri usd8-tee-enclave:release \
   --output-file "$RELEASE/usd8-tee-enclave.eif" > "$RELEASE/measurements.json"
@@ -157,8 +156,8 @@ jq -n \
   --arg rustc "$RUSTC_VERSION" --arg baseImage "$BASE_IMAGE" \
   --arg pcr0 "$PCR0" --arg pcr1 "$PCR1" --arg pcr2 "$PCR2" --arg pcr3 "$PCR3" \
   --arg teePcrHash "$TEE_PCR_HASH" \
-  --arg network "$NETWORK" --argjson chainId "$CHAIN_ID" \
-  --arg registry "$REGISTRY" --arg signer "$EXPECTED_SIGNER" \
+  --arg registry "$REGISTRY" \
+  --arg mainnetSigner "$EXPECTED_SIGNER_MAINNET" --arg sepoliaSigner "$EXPECTED_SIGNER_SEPOLIA" \
   --arg eif "$EIF_SHA256" --arg parent "$PARENT_SHA256" \
   --arg settlement "$SETTLEMENT_SHA256" --arg lambda "$LAMBDA_SHA256" \
   --arg janitor "$JANITOR_SHA256" --arg kmsPolicy "$KMS_POLICY_SHA256" \
@@ -171,11 +170,12 @@ jq -n \
     toolchain: {rustc: $rustc, enclaveBaseImage: $baseImage},
     Measurements: {HashAlgorithm: "Sha384", PCR0: $pcr0, PCR1: $pcr1, PCR2: $pcr2},
     recipientAttestation: {PCR3: $pcr3},
-    chainId: $chainId,
-    network: $network,
+    networks: [
+      {chainId: 1, network: "mainnet", signer: $mainnetSigner},
+      {chainId: 11155111, network: "sepolia", signer: $sepoliaSigner}
+    ],
     registry: $registry,
     teePcrHash: $teePcrHash,
-    signer: $signer,
     artifacts: {
       eif: {path: "usd8-tee-enclave.eif", sha256: $eif},
       parent: {path: "usd8-tee-parent", sha256: $parent},

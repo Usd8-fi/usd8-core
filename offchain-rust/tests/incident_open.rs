@@ -7,8 +7,9 @@ use std::str::FromStr;
 use std::sync::Mutex;
 use usd8_settlement::Address;
 use usd8_settlement::abi::{IDefiInsurance, IMulticall3, IRegistry};
-use usd8_settlement::config::CHAIN_ID;
-use usd8_settlement::incident_open::{build_incident_open, precheck_incident_open};
+use usd8_settlement::incident_open::{
+    IncidentOpenError, build_incident_open, precheck_incident_open,
+};
 use usd8_settlement::rpc::{Rpc, RpcError, RpcMetrics};
 
 #[path = "support/cli_http.rs"]
@@ -113,6 +114,8 @@ async fn detect_price_drop_cli_failures_do_not_emit_or_replace_output() {
     }
 }
 
+const CHAIN_ID: u64 = 1;
+const SEPOLIA_CHAIN_ID: u64 = 11_155_111;
 const REGISTRY: &str = "0x3Fa82eC1842f72c36580D84E03377b10B5E2F590";
 const DEFI: &str = "0x250cebdd9d6997ffd45c60d6e713f42e44e383ec";
 const TOKEN: &str = "0x5300000000000000000000000000000000000004";
@@ -256,13 +259,24 @@ async fn open_value<R: Rpc>(rpc: &R, authoritative: bool) -> Value {
     let token = Address::from_str(TOKEN).unwrap();
     if authoritative {
         serde_json::to_value(
-            build_incident_open(rpc, registry, token, Address::from_str(SIGNER).unwrap())
+            build_incident_open(
+                rpc,
+                CHAIN_ID,
+                registry,
+                token,
+                Address::from_str(SIGNER).unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap()
+    } else {
+        serde_json::to_value(
+            precheck_incident_open(rpc, CHAIN_ID, registry, token)
                 .await
                 .unwrap(),
         )
         .unwrap()
-    } else {
-        serde_json::to_value(precheck_incident_open(rpc, registry, token).await.unwrap()).unwrap()
     }
 }
 
@@ -624,6 +638,7 @@ struct OpenRpc {
     distress_ratio: u64,
     sample_ratios: Option<[u64; 4]>,
     multiple_drop_episodes: bool,
+    chain_id: u64,
 }
 
 impl OpenRpc {
@@ -675,7 +690,7 @@ impl Rpc for OpenRpc {
 
     async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         match method {
-            "eth_chainId" => Ok(json!(format!("0x{CHAIN_ID:x}"))),
+            "eth_chainId" => Ok(json!(format!("0x{:x}", self.chain_id))),
             "eth_getBlockByNumber" => {
                 let tag = params[0].as_str().unwrap();
                 if tag == "finalized" && self.finalized_unavailable {
@@ -921,6 +936,7 @@ fn fixture_with_finalized(active: bool, finalized_number: u64) -> OpenRpc {
         distress_ratio: 790_000_000_000_000_000,
         sample_ratios: None,
         multiple_drop_episodes: false,
+        chain_id: CHAIN_ID,
     }
 }
 
@@ -971,6 +987,7 @@ async fn open_authorization_is_derived_from_live_contract_state() {
     let rpc = fixture(false);
     let authorization = build_incident_open(
         &rpc,
+        CHAIN_ID,
         Address::from_str(REGISTRY).unwrap(),
         Address::from_str(TOKEN).unwrap(),
         Address::from_str(SIGNER).unwrap(),
@@ -992,11 +1009,7 @@ async fn open_authorization_is_derived_from_live_contract_state() {
     );
     assert_eq!(
         authorization.open_digest,
-        if cfg!(feature = "sepolia") {
-            "0x6d915f44c772287c33ef7e8f3e74620e216d4fef0a9c0c4e69937ec9c26dc8f4"
-        } else {
-            "0x0fe2fcd8777d55fbec1db684244dd8e031d966ea3ab587887e3412e9790d1963"
-        }
+        "0x0fe2fcd8777d55fbec1db684244dd8e031d966ea3ab587887e3412e9790d1963"
     );
     assert_eq!(authorization.tee_pcr_hash, format!("0x{}", "44".repeat(32)));
     assert_open_requests(&rpc, true, false);
@@ -1016,6 +1029,7 @@ async fn open_precheck_reuses_the_authoritative_drop_selection_without_a_signer(
     let rpc = fixture(false);
     let result = precheck_incident_open(
         &rpc,
+        CHAIN_ID,
         Address::from_str(REGISTRY).unwrap(),
         Address::from_str(TOKEN).unwrap(),
     )
@@ -1043,6 +1057,7 @@ async fn open_authorization_selects_the_first_transition_in_the_latest_drop_epis
     rpc.multiple_drop_episodes = true;
     let authorization = build_incident_open(
         &rpc,
+        CHAIN_ID,
         Address::from_str(REGISTRY).unwrap(),
         Address::from_str(TOKEN).unwrap(),
         Address::from_str(SIGNER).unwrap(),
@@ -1072,6 +1087,7 @@ async fn open_authorization_applies_identity_ratio_before_threshold_decision() {
     );
     let error = build_incident_open(
         &rpc,
+        CHAIN_ID,
         Address::from_str(REGISTRY).unwrap(),
         Address::from_str(TOKEN).unwrap(),
         Address::from_str(SIGNER).unwrap(),
@@ -1091,6 +1107,7 @@ async fn open_authorization_rejects_an_unbounded_sample_configuration() {
     set_price_config(&mut rpc, 600, 1, 2_000);
     let error = build_incident_open(
         &rpc,
+        CHAIN_ID,
         Address::from_str(REGISTRY).unwrap(),
         Address::from_str(TOKEN).unwrap(),
         Address::from_str(SIGNER).unwrap(),
@@ -1106,6 +1123,7 @@ async fn open_authorization_rejects_a_single_sample_twap_configuration() {
     set_price_config(&mut rpc, 10, 10, 2_000);
     let error = build_incident_open(
         &rpc,
+        CHAIN_ID,
         Address::from_str(REGISTRY).unwrap(),
         Address::from_str(TOKEN).unwrap(),
         Address::from_str(SIGNER).unwrap(),
@@ -1121,6 +1139,7 @@ async fn open_authorization_compares_unrounded_twap_sums() {
     rpc.sample_ratios = Some([1, 2, 1, 1]);
     let authorization = build_incident_open(
         &rpc,
+        CHAIN_ID,
         Address::from_str(REGISTRY).unwrap(),
         Address::from_str(TOKEN).unwrap(),
         Address::from_str(SIGNER).unwrap(),
@@ -1140,6 +1159,7 @@ async fn open_authorization_rejects_a_price_drop_of_exactly_twenty_percent() {
     rpc.distress_ratio = 800_000_000_000_000_000;
     let error = build_incident_open(
         &rpc,
+        CHAIN_ID,
         Address::from_str(REGISTRY).unwrap(),
         Address::from_str(TOKEN).unwrap(),
         Address::from_str(SIGNER).unwrap(),
@@ -1154,6 +1174,7 @@ async fn open_authorization_rejects_an_active_incident() {
     assert!(
         build_incident_open(
             &fixture(true),
+            CHAIN_ID,
             Address::from_str(REGISTRY).unwrap(),
             Address::from_str(TOKEN).unwrap(),
             Address::from_str(SIGNER).unwrap(),
@@ -1182,6 +1203,7 @@ async fn open_authorization_uses_previous_incident_snapshotted_phase_window() {
 
     build_incident_open(
         &rpc,
+        CHAIN_ID,
         Address::from_str(REGISTRY).unwrap(),
         Address::from_str(TOKEN).unwrap(),
         Address::from_str(SIGNER).unwrap(),
@@ -1297,11 +1319,17 @@ async fn run_open<R: Rpc>(
     let registry = Address::from_str(REGISTRY).unwrap();
     let token = Address::from_str(TOKEN).unwrap();
     if authoritative {
-        build_incident_open(rpc, registry, token, Address::from_str(SIGNER).unwrap())
-            .await
-            .map(|_| ())
+        build_incident_open(
+            rpc,
+            CHAIN_ID,
+            registry,
+            token,
+            Address::from_str(SIGNER).unwrap(),
+        )
+        .await
+        .map(|_| ())
     } else {
-        precheck_incident_open(rpc, registry, token)
+        precheck_incident_open(rpc, CHAIN_ID, registry, token)
             .await
             .map(|_| ())
     }
@@ -1384,6 +1412,7 @@ async fn previous_incident_terminal_deadline_uses_solidity_width() {
 
     let error = build_incident_open(
         &rpc,
+        CHAIN_ID,
         Address::from_str(REGISTRY).unwrap(),
         Address::from_str(TOKEN).unwrap(),
         Address::from_str(SIGNER).unwrap(),
@@ -1397,6 +1426,7 @@ async fn previous_incident_terminal_deadline_uses_solidity_width() {
 async fn open_authorization_rejects_when_finality_lags_beyond_the_search_window() {
     let error = build_incident_open(
         &fixture_with_finalized(false, 1_234_500),
+        CHAIN_ID,
         Address::from_str(REGISTRY).unwrap(),
         Address::from_str(TOKEN).unwrap(),
         Address::from_str(SIGNER).unwrap(),
@@ -1412,6 +1442,7 @@ async fn open_authorization_rejects_discovery_above_the_price_point_cap() {
     set_max_reference_block_age(&mut rpc, 2_000);
     let error = build_incident_open(
         &rpc,
+        CHAIN_ID,
         Address::from_str(REGISTRY).unwrap(),
         Address::from_str(TOKEN).unwrap(),
         Address::from_str(SIGNER).unwrap(),
@@ -1427,6 +1458,7 @@ async fn open_authorization_fails_closed_without_a_finalized_head() {
     rpc.finalized_unavailable = true;
     let error = build_incident_open(
         &rpc,
+        CHAIN_ID,
         Address::from_str(REGISTRY).unwrap(),
         Address::from_str(TOKEN).unwrap(),
         Address::from_str(SIGNER).unwrap(),
@@ -1442,6 +1474,7 @@ async fn open_authorization_rechecks_the_finalized_anchor_hash() {
     rpc.change_finalized_hash = true;
     let error = build_incident_open(
         &rpc,
+        CHAIN_ID,
         Address::from_str(REGISTRY).unwrap(),
         Address::from_str(TOKEN).unwrap(),
         Address::from_str(SIGNER).unwrap(),
@@ -1457,6 +1490,7 @@ async fn open_authorization_rechecks_the_latest_anchor_hash() {
     rpc.change_latest_hash = true;
     let error = build_incident_open(
         &rpc,
+        CHAIN_ID,
         Address::from_str(REGISTRY).unwrap(),
         Address::from_str(TOKEN).unwrap(),
         Address::from_str(SIGNER).unwrap(),
@@ -1470,6 +1504,7 @@ async fn open_authorization_rechecks_the_latest_anchor_hash() {
 async fn open_authorization_rejects_a_finalized_head_ahead_of_latest() {
     let error = build_incident_open(
         &fixture_with_finalized(false, 1_234_700),
+        CHAIN_ID,
         Address::from_str(REGISTRY).unwrap(),
         Address::from_str(TOKEN).unwrap(),
         Address::from_str(SIGNER).unwrap(),
@@ -1477,4 +1512,59 @@ async fn open_authorization_rejects_a_finalized_head_ahead_of_latest() {
     .await
     .unwrap_err();
     assert!(error.to_string().contains("ahead of latest"));
+}
+
+#[tokio::test]
+async fn open_authorization_binds_the_requested_supported_chain() {
+    let mut rpc = fixture(false);
+    rpc.chain_id = SEPOLIA_CHAIN_ID;
+    let authorization = build_incident_open(
+        &rpc,
+        SEPOLIA_CHAIN_ID,
+        Address::from_str(REGISTRY).unwrap(),
+        Address::from_str(TOKEN).unwrap(),
+        Address::from_str(SIGNER).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(authorization.chain_id, SEPOLIA_CHAIN_ID);
+    assert_eq!(
+        authorization.open_digest,
+        "0x6d915f44c772287c33ef7e8f3e74620e216d4fef0a9c0c4e69937ec9c26dc8f4"
+    );
+}
+
+#[tokio::test]
+async fn open_rejects_unsupported_or_mismatched_chains() {
+    let rpc = fixture(false);
+    let error = build_incident_open(
+        &rpc,
+        SEPOLIA_CHAIN_ID,
+        Address::from_str(REGISTRY).unwrap(),
+        Address::from_str(TOKEN).unwrap(),
+        Address::from_str(SIGNER).unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        IncidentOpenError::ChainId {
+            actual: CHAIN_ID,
+            expected: SEPOLIA_CHAIN_ID
+        }
+    ));
+    let mut goerli = fixture(false);
+    goerli.chain_id = 5;
+    for (rpc, expected) in [(&rpc, 5_u64), (&goerli, 5_u64)] {
+        let error = precheck_incident_open(
+            rpc,
+            expected,
+            Address::from_str(REGISTRY).unwrap(),
+            Address::from_str(TOKEN).unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, IncidentOpenError::UnsupportedChain(5)));
+    }
+    assert!(rpc.calls.lock().unwrap().is_empty());
 }

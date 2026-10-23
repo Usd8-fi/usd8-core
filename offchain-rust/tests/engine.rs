@@ -230,7 +230,7 @@ impl Rpc for EngineRpc {
     async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         self.calls.lock().unwrap().push(method.to_owned());
         match method {
-            "eth_chainId" => Ok(json!(format!("0x{:x}", usd8_settlement::config::CHAIN_ID))),
+            "eth_chainId" => Ok(json!(format!("0x{:x}", 1_u64))),
             "eth_getCode" => Ok(json!("0x01")),
             "eth_getBlockByNumber" => {
                 if params[0] == "finalized" {
@@ -545,6 +545,7 @@ fn fixture_with_boosters(root: [u8; 32], booster_amount: u64) -> (EngineRpc, Boo
     .into_iter()
     .collect();
     let config = BootstrapConfig::derived(
+        1,
         Address::from_str(REGISTRY).unwrap(),
         Address::from_str(DEFI).unwrap(),
         BOOSTER_ID,
@@ -754,6 +755,7 @@ async fn engine_batches_two_pool_storage_reads_in_one_request() {
         encoded::<IERC20::decimalsCall>(&0),
     );
     let config = BootstrapConfig::derived(
+        1,
         ka(REGISTRY),
         ka(DEFI),
         BOOSTER_ID,
@@ -827,6 +829,7 @@ fn add_second_pool(
         encoded::<IERC20::decimalsCall>(&0),
     );
     BootstrapConfig::derived(
+        1,
         ka(REGISTRY),
         ka(DEFI),
         BOOSTER_ID,

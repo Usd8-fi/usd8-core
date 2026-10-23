@@ -23,17 +23,15 @@ mod linux {
     use tokio::time::{sleep, timeout};
     use tokio_vsock::{VsockAddr, VsockListener, VsockStream};
     use usd8_tee_job_api::{
-        JOB_WIRE_SCHEMA_VERSION, JobPaths, JobWireRequest, MAX_CIPHERTEXT_BYTES, MAX_RESULT_BYTES,
-        MAX_STORED_REQUEST_BYTES, MAX_WIRE_REQUEST_BYTES, STORED_REQUEST_SCHEMA_VERSION,
-        StoredRequest, TerminalEnvelope, parent_timeout_seconds, read_frame_async,
-        settlement_rpc_authority, write_frame_async,
+        JOB_WIRE_SCHEMA_VERSION, JobPaths, JobWireRequest, KMS_RELAY_AUTHORITY, KMS_RELAY_PORT,
+        MAX_CIPHERTEXT_BYTES, MAX_RESULT_BYTES, MAX_STORED_REQUEST_BYTES, MAX_WIRE_REQUEST_BYTES,
+        RPC_RELAYS, STORED_REQUEST_SCHEMA_VERSION, StoredRequest, TerminalEnvelope,
+        parent_timeout_seconds, read_frame_async, write_frame_async,
     };
 
     type Error = Box<dyn std::error::Error + Send + Sync>;
     const ENCLAVE_CID: u32 = 16;
     const JOB_PORT: u32 = 5000;
-    const KMS_PROXY_PORT: u32 = 9001;
-    const DRPC_PROXY_PORT: u32 = 9002;
 
     struct Config {
         job_id: String,
@@ -186,6 +184,13 @@ mod linux {
         let token = credentials
             .session_token()
             .ok_or("session token required")?;
+        // Relay only the RPC of the chain this job targets; the enclave's CONNECT
+        // filter maps each authority to the same fixed port.
+        let chain_id = request.request.chain_id();
+        let rpc_relay = RPC_RELAYS
+            .iter()
+            .find(|relay| relay.chain_id == chain_id)
+            .ok_or("unsupported chain")?;
         let response_timeout = parent_timeout_seconds(&request.request);
         let wire = JobWireRequest {
             schema_version: JOB_WIRE_SCHEMA_VERSION,
@@ -198,11 +203,10 @@ mod linux {
             drpc_ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(drpc),
         };
 
-        let kms_proxy = VsockListener::bind(VsockAddr::new(libc::VMADDR_CID_ANY, KMS_PROXY_PORT))?;
-        let drpc_proxy =
-            VsockListener::bind(VsockAddr::new(libc::VMADDR_CID_ANY, DRPC_PROXY_PORT))?;
-        tokio::spawn(proxy(kms_proxy, "kms.eu-central-1.amazonaws.com:443"));
-        tokio::spawn(proxy(drpc_proxy, settlement_rpc_authority()));
+        let kms_proxy = VsockListener::bind(VsockAddr::new(libc::VMADDR_CID_ANY, KMS_RELAY_PORT))?;
+        let rpc_proxy = VsockListener::bind(VsockAddr::new(libc::VMADDR_CID_ANY, rpc_relay.port))?;
+        tokio::spawn(proxy(kms_proxy, KMS_RELAY_AUTHORITY));
+        tokio::spawn(proxy(rpc_proxy, rpc_relay.authority));
         let status = Command::new("/usr/bin/nitro-cli")
             .args([
                 "run-enclave",

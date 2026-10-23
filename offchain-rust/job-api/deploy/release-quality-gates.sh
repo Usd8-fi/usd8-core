@@ -9,9 +9,7 @@ export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-1}
 python3 "$ROOT/job-api/deploy/audit-dependencies.py"
 cd "$ROOT"
 cargo +1.94.1 fmt --check
-cargo +1.94.1 test --locked --all-targets --features nitro,sepolia
-cargo +1.94.1 clippy --locked --all-targets --features nitro,sepolia -- -D warnings
-# Mainnet is the feature-less default build.
+# One build serves every network in src/network.rs; tests cover each chain.
 cargo +1.94.1 test --locked --all-targets --features nitro
 cargo +1.94.1 clippy --locked --all-targets --features nitro -- -D warnings
 cd "$ROOT/job-api"
@@ -21,8 +19,8 @@ cargo +1.94.1 clippy --locked --all-targets --all-features -- -D warnings
 cd "$ROOT/score-api"
 cargo +1.94.1 fmt --check
 python3 "$ROOT/job-api/deploy/with-dynamodb-tests.py" -- \
-  cargo +1.94.1 test --locked --all-targets --features lambda,sepolia -- --include-ignored
-cargo +1.94.1 clippy --locked --all-targets --features lambda,sepolia -- -D warnings
+  cargo +1.94.1 test --locked --all-targets --features lambda -- --include-ignored
+cargo +1.94.1 clippy --locked --all-targets --features lambda -- -D warnings
 cd "$ROOT/score-core"
 cargo +1.94.1 fmt --check
 cargo +1.94.1 test --locked --all-targets

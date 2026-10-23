@@ -33,7 +33,7 @@ class ReleaseRootGatesTest(unittest.TestCase):
                     capture_output=True, text=True, timeout=10,
                 )
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn("set EXPECTED_SIGNER", result.stderr)
+                self.assertIn("set EXPECTED_SIGNER_MAINNET", result.stderr)
                 self.assertNotIn("CARGO_TARGET_DIR must", result.stderr)
 
     def test_root_and_score_core_have_pinned_release_gates(self):
@@ -42,8 +42,6 @@ class ReleaseRootGatesTest(unittest.TestCase):
         self.assertIn('cd "$ROOT"', root)
         for command in (
             'cargo +1.94.1 fmt --check',
-            'cargo +1.94.1 test --locked --all-targets --features nitro,sepolia',
-            'cargo +1.94.1 clippy --locked --all-targets --features nitro,sepolia -- -D warnings',
             'cargo +1.94.1 test --locked --all-targets --features nitro\n',
             'cargo +1.94.1 clippy --locked --all-targets --features nitro -- -D warnings',
         ):

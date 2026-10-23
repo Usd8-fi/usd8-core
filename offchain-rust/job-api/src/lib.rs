@@ -7,10 +7,10 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
-#[cfg(any(feature = "lambda", feature = "worker", feature = "sepolia"))]
+#[cfg(any(feature = "lambda", feature = "worker"))]
 pub mod completion_verifier;
 mod kms_recipient_cms;
-#[cfg(any(feature = "lambda", feature = "worker", feature = "sepolia"))]
+#[cfg(any(feature = "lambda", feature = "worker"))]
 pub mod settlement_verifier;
 #[cfg(feature = "worker")]
 pub use kms_recipient_cms::decrypt_kms_recipient_envelope;
@@ -18,11 +18,11 @@ pub use kms_recipient_cms::{KmsRecipientEnvelope, parse_kms_recipient_cms};
 
 const MAX_UINT256: &str =
     "115792089237316195423570985008687907853269984665640564039457584007913129639935";
-const JOB_ID_DOMAIN: &[u8] = b"USD8_TEE_JOB_V3\0";
+const JOB_ID_DOMAIN: &[u8] = b"USD8_TEE_JOB_V4\0";
 const REQUEST_COMMITMENT_DOMAIN: &[u8] = b"USD8_TEE_REQUEST_V1\0";
 
-pub const JOB_WIRE_SCHEMA_VERSION: u32 = 3;
-pub const STORED_REQUEST_SCHEMA_VERSION: u32 = 3;
+pub const JOB_WIRE_SCHEMA_VERSION: u32 = 4;
+pub const STORED_REQUEST_SCHEMA_VERSION: u32 = 4;
 
 /// Shared by the enclave response, parent receiver and stored-result reader.
 pub const MAX_RESULT_BYTES: usize = 64 * 1024 * 1024;
@@ -43,34 +43,34 @@ pub const MAX_WIRE_REQUEST_BYTES: usize = MAX_WIRE_JSON_OVERHEAD_BYTES
         * (MAX_ACCESS_KEY_ID_BYTES + MAX_SECRET_ACCESS_KEY_BYTES + MAX_SESSION_TOKEN_BYTES)
     + 2 * MAX_CIPHERTEXT_B64_BYTES;
 
-#[cfg(not(feature = "sepolia"))]
-pub const fn settlement_rpc_url() -> &'static str {
-    "https://lb.drpc.org/ogrpc?network=ethereum"
+/// Fixed parent relay for each supported chain's RPC. The enclave can reach only
+/// these TLS authorities; the chain table with RPC URLs and credential policy lives
+/// in `usd8_settlement::network`, and a test pins both tables to each other.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RpcRelay {
+    pub chain_id: u64,
+    pub authority: &'static str,
+    pub port: u32,
 }
 
-#[cfg(not(feature = "sepolia"))]
-pub const fn settlement_rpc_requires_drpc_key() -> bool {
-    true
-}
+pub const KMS_RELAY_AUTHORITY: &str = "kms.eu-central-1.amazonaws.com:443";
+pub const KMS_RELAY_PORT: u32 = 9001;
+pub const RPC_RELAYS: [RpcRelay; 2] = [
+    RpcRelay {
+        chain_id: 1,
+        authority: "lb.drpc.org:443",
+        port: 9002,
+    },
+    RpcRelay {
+        chain_id: 11_155_111,
+        authority: "rpc.sepolia.ethpandaops.io:443",
+        port: 9003,
+    },
+];
 
-#[cfg(not(feature = "sepolia"))]
-pub const fn settlement_rpc_authority() -> &'static str {
-    "lb.drpc.org:443"
-}
-
-#[cfg(feature = "sepolia")]
-pub const fn settlement_rpc_url() -> &'static str {
-    "https://rpc.sepolia.ethpandaops.io"
-}
-
-#[cfg(feature = "sepolia")]
-pub const fn settlement_rpc_requires_drpc_key() -> bool {
-    false
-}
-
-#[cfg(feature = "sepolia")]
-pub const fn settlement_rpc_authority() -> &'static str {
-    "rpc.sepolia.ethpandaops.io:443"
+/// True only for chains served by this release.
+pub fn is_supported_chain(chain_id: u64) -> bool {
+    RPC_RELAYS.iter().any(|relay| relay.chain_id == chain_id)
 }
 
 type HmacSha256 = Hmac<Sha256>;
@@ -121,11 +121,14 @@ pub fn connect_proxy_port(request: &[u8]) -> Option<u32> {
     }
     let first_line_end = request.windows(2).position(|window| window == b"\r\n")?;
     let line = &request[..first_line_end];
-    if line == b"CONNECT kms.eu-central-1.amazonaws.com:443 HTTP/1.1" {
-        return Some(9001);
+    let allowed = |authority: &str| line == format!("CONNECT {authority} HTTP/1.1").as_bytes();
+    if allowed(KMS_RELAY_AUTHORITY) {
+        return Some(KMS_RELAY_PORT);
     }
-    let rpc_connect = format!("CONNECT {} HTTP/1.1", settlement_rpc_authority());
-    (line == rpc_connect.as_bytes()).then_some(9002)
+    RPC_RELAYS
+        .iter()
+        .find(|relay| allowed(relay.authority))
+        .map(|relay| relay.port)
 }
 
 pub async fn write_frame_async<W: tokio::io::AsyncWrite + Unpin, T: Serialize>(
@@ -320,6 +323,7 @@ pub const fn parent_timeout_seconds(request: &CanonicalRequest) -> u64 {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CanonicalSettlementRequest {
+    pub chain_id: u64,
     pub incident_id: String,
     pub registry: String,
 }
@@ -327,6 +331,7 @@ pub struct CanonicalSettlementRequest {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CanonicalOpenRequest {
+    pub chain_id: u64,
     pub insured_token: String,
     pub registry: String,
 }
@@ -370,14 +375,32 @@ pub enum ProtocolError {
     InvalidSettlementRoot,
 }
 
+fn validate_chain_id(chain_id: u64) -> Result<u64, ProtocolError> {
+    is_supported_chain(chain_id)
+        .then_some(chain_id)
+        .ok_or(ProtocolError::InvalidChainId)
+}
+
+impl CanonicalRequest {
+    /// The chain this job targets; part of the canonical request and job ID.
+    pub const fn chain_id(&self) -> u64 {
+        match self {
+            Self::Settlement(request) => request.chain_id,
+            Self::Open(request) => request.chain_id,
+        }
+    }
+}
+
 pub fn canonicalize_request(
     body: &[u8],
+    configured_chain_id: u64,
     configured_registry: &str,
 ) -> Result<CanonicalRequest, ProtocolError> {
     let request: SettlementApiRequest =
         serde_json::from_slice(body).map_err(|_| ProtocolError::InvalidJson)?;
     validate_incident_id(&request.incident_id)?;
     Ok(CanonicalRequest::Settlement(CanonicalSettlementRequest {
+        chain_id: validate_chain_id(configured_chain_id)?,
         incident_id: request.incident_id,
         registry: normalize_registry(configured_registry)?,
     }))
@@ -385,6 +408,7 @@ pub fn canonicalize_request(
 
 pub fn canonicalize_open_request(
     body: &[u8],
+    configured_chain_id: u64,
     configured_registry: &str,
 ) -> Result<CanonicalRequest, ProtocolError> {
     let request: OpenApiRequest =
@@ -392,6 +416,7 @@ pub fn canonicalize_open_request(
     let insured_token = normalize_address(&request.insured_token)
         .map_err(|_| ProtocolError::InvalidInsuredToken)?;
     Ok(CanonicalRequest::Open(CanonicalOpenRequest {
+        chain_id: validate_chain_id(configured_chain_id)?,
         insured_token,
         registry: normalize_registry(configured_registry)?,
     }))
@@ -426,15 +451,6 @@ fn normalize_registry(value: &str) -> Result<String, ProtocolError> {
     normalize_address(value).map_err(|_| ProtocolError::InvalidRegistry)
 }
 
-/// Network identity is release policy, never a public request field.
-pub const fn configured_chain_id() -> u64 {
-    if cfg!(feature = "sepolia") {
-        11_155_111
-    } else {
-        1
-    }
-}
-
 /// Registry-scoped incident numbers identify the canonical protocol work.
 /// A module supplied by a caller (or an uploaded artifact) is not authoritative.
 pub fn canonical_work_id(
@@ -443,7 +459,10 @@ pub fn canonical_work_id(
 ) -> Result<String, ServiceError> {
     let mut hash = Sha256::new();
     hash.update(b"USD8_CANONICAL_WORK_V1\0");
-    hash.update(configured_chain_id().to_be_bytes());
+    if !is_supported_chain(request.chain_id()) {
+        return Err(ServiceError::InvalidRequest);
+    }
+    hash.update(request.chain_id().to_be_bytes());
     hash.update(
         normalize_address(configured_module)
             .map_err(|_| ServiceError::InvalidRequest)?
@@ -659,6 +678,7 @@ fn valid_dns_label(value: &str, min: usize, max: usize) -> bool {
 
 #[derive(Clone, Debug)]
 pub struct AppConfig {
+    pub chain_id: u64,
     pub registry: String,
     pub defi_insurance: String,
     pub job_secret: Vec<u8>,
@@ -1162,7 +1182,7 @@ impl<S: JobStore, L: InstanceLauncher> App<S, L> {
         idempotency_key: &str,
         body: &[u8],
     ) -> Result<SubmitOutcome, ServiceError> {
-        let request = canonicalize_request(body, &self.config.registry)
+        let request = canonicalize_request(body, self.config.chain_id, &self.config.registry)
             .map_err(|_| ServiceError::InvalidRequest)?;
         // Validate the legacy retry header, but never use it as settlement identity.
         derive_job_id(&self.config.job_secret, idempotency_key, &request)
@@ -1176,7 +1196,7 @@ impl<S: JobStore, L: InstanceLauncher> App<S, L> {
         idempotency_key: &str,
         body: &[u8],
     ) -> Result<SubmitOutcome, ServiceError> {
-        let request = canonicalize_open_request(body, &self.config.registry)
+        let request = canonicalize_open_request(body, self.config.chain_id, &self.config.registry)
             .map_err(|_| ServiceError::InvalidRequest)?;
         derive_job_id(&self.config.job_secret, idempotency_key, &request)
             .map_err(|_| ServiceError::InvalidRequest)?;
@@ -1485,6 +1505,9 @@ impl<S: JobStore, L: InstanceLauncher> App<S, L> {
         incident_id: &str,
         root: &str,
     ) -> Result<PollOutcome, ServiceError> {
+        if chain_id != self.config.chain_id {
+            return Err(ServiceError::InvalidRequest);
+        }
         let locator = SettlementLocator::new(chain_id, registry, defi_insurance, incident_id, root)
             .map_err(|_| ServiceError::InvalidRequest)?;
         if locator.registry
@@ -1513,6 +1536,7 @@ impl<S: JobStore, L: InstanceLauncher> App<S, L> {
             return Err(ServiceError::InvalidStoredResult);
         }
         let request = CanonicalRequest::Settlement(CanonicalSettlementRequest {
+            chain_id: self.config.chain_id,
             incident_id: incident_id.to_owned(),
             registry: normalize_registry(registry).map_err(|_| ServiceError::InvalidRequest)?,
         });

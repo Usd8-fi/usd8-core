@@ -20,21 +20,29 @@ class MeasuredRegistryTest(unittest.TestCase):
         self.assertIn('USD8_REGISTRY="$REGISTRY"', script)
         self.assertIn("--bin usd8-tee-enclave", script)
 
-    def test_release_build_selects_exactly_one_network_at_compile_time(self) -> None:
+    def test_release_build_serves_all_networks_with_per_network_signers(self) -> None:
         script = BUILD_RELEASE.read_text()
-        self.assertIn('NETWORK=${NETWORK:?set NETWORK to mainnet or sepolia}', script)
-        self.assertIn("*) echo 'NETWORK must be mainnet or sepolia' >&2; exit 2 ;;", script)
-        mainnet = script.split("  mainnet)", 1)[1].split(";;", 1)[0]
-        sepolia = script.split("  sepolia)", 1)[1].split(";;", 1)[0]
-        self.assertIn("ROOT_FEATURES=()", mainnet)
-        self.assertIn("JOB_FEATURES=worker,parent\n", mainnet)
-        self.assertIn("LAMBDA_FEATURES=lambda,janitor\n", mainnet)
-        self.assertIn("CHAIN_ID=1\n", mainnet)
-        self.assertNotIn("sepolia", mainnet)
-        self.assertIn("JOB_FEATURES=worker,parent,sepolia", sepolia)
-        self.assertIn("LAMBDA_FEATURES=lambda,janitor,sepolia", sepolia)
-        self.assertIn("CHAIN_ID=11155111", sepolia)
+        self.assertIn("JOB_FEATURES=worker,parent\n", script)
+        self.assertIn("LAMBDA_FEATURES=lambda,janitor\n", script)
+        self.assertNotIn("sepolia,", script)
+        self.assertNotIn(",sepolia", script)
+        self.assertIn("EXPECTED_SIGNER_MAINNET=${EXPECTED_SIGNER_MAINNET:?", script)
+        self.assertIn("EXPECTED_SIGNER_SEPOLIA=${EXPECTED_SIGNER_SEPOLIA:?", script)
+        self.assertIn("mainnet and Sepolia must use distinct signers", script)
+        self.assertIn('--build-arg "EXPECTED_SIGNER_MAINNET=$EXPECTED_SIGNER_MAINNET"', script)
+        self.assertIn('--build-arg "EXPECTED_SIGNER_SEPOLIA=$EXPECTED_SIGNER_SEPOLIA"', script)
+        self.assertIn('{chainId: 1, network: "mainnet", signer: $mainnetSigner}', script)
+        self.assertIn('{chainId: 11155111, network: "sepolia", signer: $sepoliaSigner}', script)
         self.assertIn('--features "$LAMBDA_FEATURES" --bin usd8-tee-job-lambda', script)
+        dockerfile = (JOB_API / "deploy" / "Dockerfile.enclave").read_text()
+        self.assertIn('ENV USD8_EXPECTED_SIGNER_MAINNET="$EXPECTED_SIGNER_MAINNET"', dockerfile)
+        self.assertIn('ENV USD8_EXPECTED_SIGNER_SEPOLIA="$EXPECTED_SIGNER_SEPOLIA"', dockerfile)
+
+    def test_finalization_binds_the_lane_chain(self) -> None:
+        source = FINALIZE_RELEASE.read_text()
+        self.assertIn("CHAIN_ID=${CHAIN_ID:?", source)
+        self.assertIn("'any(.networks[]; .chainId == $chain)'", source)
+        self.assertIn("USD8_CHAIN_ID: $chainId", source)
 
     def test_release_build_discards_unmanifested_measurements_sidecar(self) -> None:
         script = BUILD_RELEASE.read_text()

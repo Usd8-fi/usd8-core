@@ -37,10 +37,16 @@ SECURITY_GROUP_ID=${SECURITY_GROUP_ID:?set SECURITY_GROUP_ID}
 JANITOR_MAX_AGE_SECONDS=${JANITOR_MAX_AGE_SECONDS:?set JANITOR_MAX_AGE_SECONDS}
 USD8_JOB_HMAC_KEY_B64=${USD8_JOB_HMAC_KEY_B64:?set USD8_JOB_HMAC_KEY_B64}
 USD8_PRECHECK_RPC_URL=${USD8_PRECHECK_RPC_URL:?set USD8_PRECHECK_RPC_URL}
+# The lane this candidate deploys: one release serves every network in its manifest.
+CHAIN_ID=${CHAIN_ID:?set CHAIN_ID to the lane chain (1 or 11155111)}
 
 [[ "$AMI_ID" =~ ^ami-[0-9a-f]+$ ]] || { echo 'invalid AMI_ID' >&2; exit 2; }
 [[ "$AWS_REGION" == eu-central-1 ]] || { echo 'AWS_REGION must be eu-central-1' >&2; exit 2; }
 [[ ! -e "$OUT" ]] || { echo "candidate release already exists: $OUT" >&2; exit 2; }
+[[ "$CHAIN_ID" =~ ^[1-9][0-9]*$ ]] && jq -e --argjson chain "$CHAIN_ID" \
+  'any(.networks[]; .chainId == $chain)' "$BUILD_DIR/release-manifest.json" >/dev/null || {
+  echo 'CHAIN_ID is not one of the release networks' >&2; exit 2;
+}
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 python3 "$HERE/verify-release.py" "$BUILD_DIR/release-manifest.json" --allow-built
@@ -127,7 +133,7 @@ jq \
   --arg instanceProfile "$INSTANCE_PROFILE" --arg subnet "$SUBNET_ID" \
   --arg securityGroup "$SECURITY_GROUP_ID" --arg janitorMaxAge "$JANITOR_MAX_AGE_SECONDS" \
   --arg maxActiveWorkers "$USD8_MAX_ACTIVE_WORKERS" --arg maxStartsPerHour "$USD8_MAX_STARTS_PER_HOUR" \
-  --arg jobHmacKeySha256 "$JOB_HMAC_KEY_SHA256" \
+  --arg jobHmacKeySha256 "$JOB_HMAC_KEY_SHA256" --arg chainId "$CHAIN_ID" \
   --arg precheckRpcUrlSha256 "$PRECHECK_RPC_URL_SHA256" \
   --arg kmsPolicyHash "$KMS_POLICY_SHA256" --arg instancePolicyHash "$INSTANCE_POLICY_SHA256" \
   --arg lambdaPolicyHash "$LAMBDA_POLICY_SHA256" --arg janitorPolicyHash "$JANITOR_POLICY_SHA256" '
@@ -161,6 +167,7 @@ jq \
       janitorPolicyName: $janitorPolicyName,
       functionUrlAuthType: "AWS_IAM",
       lambdaEnvironment: {
+        USD8_CHAIN_ID: $chainId,
         USD8_REGISTRY: .registry,
         USD8_DEFI_INSURANCE: $defiInsurance,
         USD8_MAX_ACTIVE_WORKERS: $maxActiveWorkers,

@@ -4,7 +4,6 @@ use crate::chain::{
     aggregate_reads, block_by_number, chain_id, decode_read, defi_insurance_at, finalized_block,
     latest_block, ratios_at, read_call,
 };
-use crate::config::CHAIN_ID;
 use crate::rpc::Rpc;
 use crate::typed_data::{IncidentOpenDigestInput, incident_open_digest};
 use alloy_primitives::{Address as AlloyAddress, U256};
@@ -50,8 +49,10 @@ impl IncidentOpenAuthorization {
 pub enum IncidentOpenError {
     #[error(transparent)]
     Chain(#[from] crate::chain::ChainError),
-    #[error("RPC chain id {actual} does not match compiled chain id {expected}")]
+    #[error("RPC chain id {actual} does not match expected chain id {expected}")]
     ChainId { actual: u64, expected: u64 },
+    #[error("chain {0} is not in the supported network table")]
+    UnsupportedChain(u64),
     #[error("DefiInsurance reverse Registry binding mismatch")]
     RegistryMismatch,
     #[error("nextIncidentId is zero")]
@@ -218,14 +219,18 @@ async fn discover_incident_open_twap<R: Rpc + ?Sized>(
 /// must rerun authoritative verification inside the measured enclave before signing.
 pub async fn precheck_incident_open<R: Rpc + ?Sized>(
     rpc: &R,
+    expected_chain_id: u64,
     registry: Address,
     insured_token: Address,
 ) -> Result<IncidentOpenPrecheck, IncidentOpenError> {
+    if crate::network::network_for_chain(expected_chain_id).is_none() {
+        return Err(IncidentOpenError::UnsupportedChain(expected_chain_id));
+    }
     let actual_chain_id = chain_id(rpc).await?;
-    if actual_chain_id != CHAIN_ID {
+    if actual_chain_id != expected_chain_id {
         return Err(IncidentOpenError::ChainId {
             actual: actual_chain_id,
-            expected: CHAIN_ID,
+            expected: expected_chain_id,
         });
     }
     let finalized = finalized_block(rpc).await?;
@@ -367,15 +372,19 @@ pub async fn precheck_incident_open<R: Rpc + ?Sized>(
 
 pub async fn build_incident_open<R: Rpc + ?Sized>(
     rpc: &R,
+    expected_chain_id: u64,
     registry: Address,
     insured_token: Address,
     expected_signer: Address,
 ) -> Result<IncidentOpenAuthorization, IncidentOpenError> {
+    if crate::network::network_for_chain(expected_chain_id).is_none() {
+        return Err(IncidentOpenError::UnsupportedChain(expected_chain_id));
+    }
     let actual_chain_id = chain_id(rpc).await?;
-    if actual_chain_id != CHAIN_ID {
+    if actual_chain_id != expected_chain_id {
         return Err(IncidentOpenError::ChainId {
             actual: actual_chain_id,
-            expected: CHAIN_ID,
+            expected: expected_chain_id,
         });
     }
     let finalized = finalized_block(rpc).await?;

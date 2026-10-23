@@ -105,6 +105,7 @@ fn main() {
         hash: format!("0x{n:064x}"),
     };
     let config = BootstrapConfig::derived(
+        1,
         address(1),
         address(2),
         1,

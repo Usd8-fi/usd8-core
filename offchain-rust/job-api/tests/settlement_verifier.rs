@@ -1,4 +1,4 @@
-#![cfg(any(feature = "sepolia", feature = "lambda", feature = "worker"))]
+#![cfg(any(feature = "lambda", feature = "worker"))]
 #[path = "../src/settlement_verifier.rs"]
 mod settlement_verifier;
 #[path = "../../tests/support/mod.rs"]
@@ -920,6 +920,7 @@ async fn adapter_incomplete_execution_evidence_is_unavailable() {
         );
         let request = usd8_tee_job_api::canonicalize_request(
             br#"{"incidentId":"1"}"#,
+            1,
             &address(1).to_string(),
         )
         .unwrap();

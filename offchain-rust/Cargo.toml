@@ -14,7 +14,6 @@ path = "src/lib.rs"
 [features]
 default = []
 nitro = ["dep:aws-nitro-enclaves-nsm-api"]
-sepolia = []
 ffi-tools = []
 kernel-tools = []
 

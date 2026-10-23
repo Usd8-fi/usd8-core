@@ -62,6 +62,7 @@ fn score_cli_fixture() -> ScoreCliRpc {
 async fn compute_insurance_score_cli_replays_finalized_score_over_http() {
     let expected = usd8_settlement::score::insurance_score_at(
         &score_cli_fixture(),
+        1,
         config().registry,
         config().registry,
     )
@@ -143,7 +144,7 @@ impl Rpc for ScoreFaultRpc {
 #[tokio::test]
 async fn compute_insurance_score_cli_errors_are_not_zero_score_outputs() {
     for (fault, message) in [
-        ("chain", "wrong chain"),
+        ("chain", "not a supported network"),
         ("logs", "RPC"),
         ("reorg", "score reference"),
     ] {
@@ -208,7 +209,7 @@ struct CallRpc {
 impl Rpc for CallRpc {
     async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         match method {
-            "eth_chainId" => Ok(json!(format!("0x{:x}", usd8_settlement::config::CHAIN_ID))),
+            "eth_chainId" => Ok(json!(format!("0x{:x}", 1_u64))),
             "eth_call" => {
                 self.calls.lock().unwrap().push(params.clone());
                 support::dispatch(&params, |params| {
@@ -395,6 +396,7 @@ fn fixture_with_feed_decimals(answer: I256, feed_decimals: u8) -> CallRpc {
 
 fn config() -> BootstrapConfig {
     BootstrapConfig::derived(
+        1,
         Address::from_str(REGISTRY).unwrap(),
         Address::from_str(DEFI).unwrap(),
         1,
@@ -485,7 +487,7 @@ async fn bootstrap_aggregate_faults_abort_without_fallback() {
         let rpc =
             support::FaultRpc::new(fixture(I256::try_from(100_000_000i64).unwrap()), fault, 0);
         assert!(
-            derive_bootstrap_config_at(&rpc, config().registry, config().defi_insurance, 90)
+            derive_bootstrap_config_at(&rpc, 1, config().registry, config().defi_insurance, 90)
                 .await
                 .is_err(),
             "{fault}"
@@ -499,7 +501,7 @@ async fn registry_root_derives_historical_runtime_configuration() {
     let rpc = fixture(I256::try_from(100_000_000i64).unwrap());
     let registry = Address::from_str(REGISTRY).unwrap();
     let defi = Address::from_str(DEFI).unwrap();
-    let config = derive_bootstrap_config_at(&rpc, registry, defi, 90)
+    let config = derive_bootstrap_config_at(&rpc, 1, registry, defi, 90)
         .await
         .unwrap();
 
@@ -546,7 +548,7 @@ async fn public_score_snapshot_batches_config_and_spent() {
         encoded::<IRegistry::scoreSpentCall>(&U256::ZERO),
     );
     let snapshot =
-        usd8_settlement::score::insurance_score_at(&rpc, config().registry, config().registry)
+        usd8_settlement::score::insurance_score_at(&rpc, 1, config().registry, config().registry)
             .await
             .unwrap();
     assert_eq!(snapshot.gross_earned_score, "0");
@@ -576,7 +578,7 @@ async fn bootstrap_chunks_large_topology_deterministically() {
             poolAddrs: assets.clone(),
         }),
     );
-    let cfg = derive_bootstrap_config_at(&rpc, config().registry, config().defi_insurance, 90)
+    let cfg = derive_bootstrap_config_at(&rpc, 1, config().registry, config().defi_insurance, 90)
         .await
         .unwrap();
     for asset in assets {
@@ -609,7 +611,7 @@ async fn bootstrap_chunks_large_topology_deterministically() {
 #[tokio::test]
 async fn bootstrap_single_feed_stays_direct_and_empty_feeds_need_no_call() {
     let rpc = fixture(I256::try_from(100_000_000i64).unwrap());
-    derive_bootstrap_config_at(&rpc, config().registry, config().defi_insurance, 90)
+    derive_bootstrap_config_at(&rpc, 1, config().registry, config().defi_insurance, 90)
         .await
         .unwrap();
     assert_eq!(rpc.calls.lock().unwrap()[2][0]["to"], REGISTRY);
@@ -624,7 +626,7 @@ async fn bootstrap_single_feed_stays_direct_and_empty_feeds_need_no_call() {
             poolAddrs: vec![],
         }),
     );
-    derive_bootstrap_config_at(&empty, config().registry, config().defi_insurance, 90)
+    derive_bootstrap_config_at(&empty, 1, config().registry, config().defi_insurance, 90)
         .await
         .unwrap();
     assert_eq!(empty.calls.lock().unwrap().len(), 2);

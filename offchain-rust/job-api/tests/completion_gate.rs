@@ -1,4 +1,4 @@
-#![cfg(any(feature = "sepolia", feature = "lambda", feature = "worker"))]
+#![cfg(any(feature = "lambda", feature = "worker"))]
 #[allow(dead_code)]
 #[path = "../src/settlement_verifier.rs"]
 mod settlement_verifier;
@@ -18,7 +18,7 @@ fn hash(byte: u8) -> String {
 }
 fn policy() -> PromotionPolicy {
     PromotionPolicy {
-        chain_id: usd8_tee_job_api::configured_chain_id(),
+        chain_id: 1_u64,
         registry: address(1),
         defi_insurance: address(2),
     }
@@ -35,7 +35,7 @@ fn fixture() -> Value {
     };
     let root = SettlementTree::new(&1u8.into(), &[row]).unwrap().root_hex();
     let digest = settlement_digest(&SettlementDigestInput {
-        chain_id: usd8_tee_job_api::configured_chain_id(),
+        chain_id: 1_u64,
         verifying_contract: address(2),
         incident_id: 1u8.into(),
         root: root.clone(),
@@ -47,7 +47,7 @@ fn fixture() -> Value {
     })
     .unwrap();
     let sig = sign_digest(&[7; 32], &hex::decode(&digest[2..]).unwrap()).unwrap();
-    json!({"schemaVersion":2,"chainId":usd8_tee_job_api::configured_chain_id(),"registry":address(1).to_string(),"defiInsurance":address(2).to_string(),"incidentId":"1","referenceBlock":"8","root":root,"unresolvedClaims":"1","poolAddrs":[address(4).to_string()],"poolPayouts":["100"],"claimSetHash":hash(5),"teePcrHash":hash(6),"protocolFeeShareBps":"1000","settlementDigest":digest,"signature":sig.signature,"signer":sig.signer,"rows":[{"claimId":"1","user":address(3).to_string(),"amounts":["90"],"scoreSpent":"2","boostedScore":"2","eligibleAmount":"4","eligibleBoosterAmount":"0"}]})
+    json!({"schemaVersion":2,"chainId":1_u64,"registry":address(1).to_string(),"defiInsurance":address(2).to_string(),"incidentId":"1","referenceBlock":"8","root":root,"unresolvedClaims":"1","poolAddrs":[address(4).to_string()],"poolPayouts":["100"],"claimSetHash":hash(5),"teePcrHash":hash(6),"protocolFeeShareBps":"1000","settlementDigest":digest,"signature":sig.signature,"signer":sig.signer,"rows":[{"claimId":"1","user":address(3).to_string(),"amounts":["90"],"scoreSpent":"2","boostedScore":"2","eligibleAmount":"4","eligibleBoosterAmount":"0"}]})
 }
 use async_trait::async_trait;
 use sha3::{Digest, Keccak256};
@@ -85,7 +85,7 @@ impl Rpc for MockRpc {
             .unwrap()
             .push((method.into(), params.clone()));
         Ok(match method {
-            "eth_chainId" => json!(format!("0x{:x}", usd8_tee_job_api::configured_chain_id())),
+            "eth_chainId" => json!(format!("0x{:x}", 1_u64)),
             "eth_getCode" => json!("0x6000"),
             "eth_getBlockByNumber" => {
                 let n = match params[0].as_str().unwrap() {
@@ -143,7 +143,7 @@ use usd8_tee_job_api::{
     CanonicalRequest, CompletionVerifier, ServiceError, TerminalEnvelope, TerminalStatus,
 };
 fn request() -> CanonicalRequest {
-    usd8_tee_job_api::canonicalize_request(br#"{"incidentId":"1"}"#, &address(1).to_string())
+    usd8_tee_job_api::canonicalize_request(br#"{"incidentId":"1"}"#, 1, &address(1).to_string())
         .unwrap()
 }
 fn payload() -> Value {
@@ -290,6 +290,7 @@ fn app<R: Rpc + 'static>(
 ) -> App<Store, Launcher> {
     App::new(
         AppConfig {
+            chain_id: 1,
             registry: address(1).to_string(),
             defi_insurance: address(2).to_string(),
             job_secret: vec![42; 32],
@@ -309,7 +310,7 @@ fn app<R: Rpc + 'static>(
 }
 fn shared_key() -> String {
     SettlementLocator::new(
-        usd8_tee_job_api::configured_chain_id(),
+        1_u64,
         &address(1).to_string(),
         &address(2).to_string(),
         "1",
@@ -396,7 +397,7 @@ async fn existing_shared_object_does_not_bypass_actual_payload_authentication() 
     );
     assert_eq!(
         app.settlement(
-            usd8_tee_job_api::configured_chain_id(),
+            1_u64,
             &address(1).to_string(),
             &address(2).to_string(),
             "1",

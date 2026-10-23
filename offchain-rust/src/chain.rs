@@ -599,6 +599,7 @@ pub async fn incident_pools_and_signer_at<R: Rpc + ?Sized>(
 
 pub async fn derive_bootstrap_config_at<R: Rpc + ?Sized>(
     rpc: &R,
+    chain_id: u64,
     registry: Address,
     expected_defi_insurance: Address,
     block_number: u64,
@@ -648,6 +649,7 @@ pub async fn derive_bootstrap_config_at<R: Rpc + ?Sized>(
         );
     }
     BootstrapConfig::derived(
+        chain_id,
         registry,
         defi_insurance,
         booster_id,

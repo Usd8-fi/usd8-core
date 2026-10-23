@@ -77,7 +77,7 @@ class FinalizationCliTest(unittest.TestCase):
                    "SUBNET_ID": "subnet-fffffffffffffffff",
                    "SECURITY_GROUP_ID": aws["lambdaEnvironment"]["USD8_TEE_SECURITY_GROUP_ID"],
                    "JANITOR_MAX_AGE_SECONDS": "1500", "USD8_MAX_ACTIVE_WORKERS": "4", "USD8_MAX_STARTS_PER_HOUR": "16", "DEFI_INSURANCE": "0x" + "d" * 40,
-                   "USD8_JOB_HMAC_KEY_B64": "synthetic-secret-never-print", "USD8_PRECHECK_RPC_URL": "https://fixture.invalid/secret",
+                   "USD8_JOB_HMAC_KEY_B64": "synthetic-secret-never-print", "USD8_PRECHECK_RPC_URL": "https://fixture.invalid/secret", "CHAIN_ID": "11155111",
                    "SCORE_PACKAGE": str(root / "score.zip"), "SCORE_CONFIG_JSON": str(root / "score.json"),
                    "SCORE_RUNTIME_POLICY_JSON": str(root / "score-policy.json")}
             env["USD8_MAX_ACTIVE_WORKERS"] = active

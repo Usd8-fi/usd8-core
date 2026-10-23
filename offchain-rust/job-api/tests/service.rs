@@ -153,6 +153,7 @@ impl InstanceLauncher for FakeLauncher {
 fn app(store: Arc<FakeStore>, launcher: Arc<FakeLauncher>) -> App<FakeStore, FakeLauncher> {
     App::new(
         AppConfig {
+            chain_id: 1,
             registry: REGISTRY.into(),
             defi_insurance: DEFI_INSURANCE.into(),
             job_secret: b"0123456789abcdef0123456789abcdef".to_vec(),
@@ -190,7 +191,7 @@ async fn submit_is_idempotent_and_reuses_ec2_client_token() {
         .unwrap()
         .clone();
     let value: serde_json::Value = serde_json::from_slice(&stored).unwrap();
-    assert_eq!(value["schemaVersion"], 3);
+    assert_eq!(value["schemaVersion"], 4);
     assert_eq!(value["request"]["kind"], "settlement");
     assert_eq!(value["request"]["incidentId"], "7");
     assert_eq!(value["jobId"], first.job_id);
@@ -239,7 +240,7 @@ async fn open_submit_stores_a_distinct_canonical_job() {
         .unwrap()
         .clone();
     let value: serde_json::Value = serde_json::from_slice(&stored).unwrap();
-    assert_eq!(value["schemaVersion"], 3);
+    assert_eq!(value["schemaVersion"], 4);
     assert_eq!(value["request"]["kind"], "open");
     assert!(value["request"].get("referenceBlock").is_none());
     assert_eq!(
@@ -325,6 +326,7 @@ fn custom_app(
 ) -> App<FakeStore, FakeLauncher> {
     App::new(
         AppConfig {
+            chain_id: 1,
             registry: REGISTRY.into(),
             defi_insurance: module.into(),
             job_secret: vec![secret; 32],
@@ -892,6 +894,7 @@ fn artifact_app(
 ) -> App<FakeStore, FakeLauncher> {
     App::new(
         AppConfig {
+            chain_id: 11_155_111,
             registry: REGISTRY.into(),
             defi_insurance: DEFI_INSURANCE.into(),
             job_secret: b"0123456789abcdef0123456789abcdef".to_vec(),
@@ -1433,4 +1436,18 @@ async fn poll_validates_terminal_binding_size_and_known_jobs() {
         app.poll("../escape").await.unwrap_err(),
         ServiceError::InvalidRequest
     );
+}
+
+#[tokio::test]
+async fn settlement_lookup_rejects_another_lanes_chain() {
+    let service = app(
+        Arc::new(FakeStore::default()),
+        Arc::new(FakeLauncher::default()),
+    );
+    assert!(matches!(
+        service
+            .settlement(11_155_111, REGISTRY, DEFI_INSURANCE, "7", ROOT)
+            .await,
+        Err(ServiceError::InvalidRequest)
+    ));
 }

@@ -57,6 +57,7 @@ fn request() -> JobWireRequest {
             schema_version: STORED_REQUEST_SCHEMA_VERSION,
             job_id: "a".repeat(64),
             request: CanonicalRequest::Settlement(CanonicalSettlementRequest {
+                chain_id: 1,
                 incident_id: "7".into(),
                 registry: "0x1111111111111111111111111111111111111111".into(),
             }),

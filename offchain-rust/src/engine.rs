@@ -345,14 +345,19 @@ fn assert_incident_anchors(
 #[allow(clippy::too_many_lines)]
 pub async fn settlement_config_from_registry<R: Rpc + ?Sized>(
     rpc: &R,
+    expected_chain_id: u64,
     registry: Address,
     incident_id: &BigUint,
 ) -> Result<BootstrapConfig, EngineError> {
-    let actual_chain = chain_id(rpc).await?;
-    if actual_chain != crate::config::CHAIN_ID {
+    if crate::network::network_for_chain(expected_chain_id).is_none() {
         return Err(EngineError::Invariant(format!(
-            "wrong chain: RPC reports {actual_chain}, expected {}",
-            crate::config::CHAIN_ID
+            "unsupported chain {expected_chain_id}"
+        )));
+    }
+    let actual_chain = chain_id(rpc).await?;
+    if actual_chain != expected_chain_id {
+        return Err(EngineError::Invariant(format!(
+            "wrong chain: RPC reports {actual_chain}, expected {expected_chain_id}"
         )));
     }
     let defi_insurance = defi_insurance_at(rpc, registry, None).await?;
@@ -367,9 +372,15 @@ pub async fn settlement_config_from_registry<R: Rpc + ?Sized>(
             "incident {incident_id} does not exist"
         )));
     }
-    derive_bootstrap_config_at(rpc, registry, defi_insurance, incident.open_block)
-        .await
-        .map_err(EngineError::from)
+    derive_bootstrap_config_at(
+        rpc,
+        expected_chain_id,
+        registry,
+        defi_insurance,
+        incident.open_block,
+    )
+    .await
+    .map_err(EngineError::from)
 }
 
 #[allow(clippy::too_many_lines)]

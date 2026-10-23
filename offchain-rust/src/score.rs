@@ -3,7 +3,7 @@ use crate::chain::{
     ChainError, block_by_number, chain_id, defi_insurance_at, earned_score_of, finalized_block,
     score_config_and_spent_at,
 };
-use crate::config::{CHAIN_ID, LOG_RESULT_CAP, MAX_LOG_RANGE};
+use crate::config::{LOG_RESULT_CAP, MAX_LOG_RANGE};
 use crate::rpc::{LogMetrics, Rpc};
 use num_bigint::BigUint;
 use num_traits::Zero;
@@ -37,6 +37,8 @@ pub enum ScoreError {
     WrongChain { actual: u64, expected: u64 },
     #[error("Registry defiInsurance is zero")]
     ZeroDefiInsurance,
+    #[error("chain {0} is not in the supported network table")]
+    UnsupportedChain(u64),
 }
 
 pub const fn score_cutoff_block(reference_block: u64, min_holding_required: u64) -> u64 {
@@ -57,14 +59,17 @@ fn available_score(gross: &BigUint, spent: &BigUint) -> BigUint {
 
 pub async fn insurance_score_at<R: Rpc + ?Sized>(
     rpc: &R,
+    expected_chain_id: u64,
     registry: Address,
     account: Address,
 ) -> Result<InsuranceScoreSnapshot, ScoreError> {
+    let network = crate::network::network_name(expected_chain_id)
+        .ok_or(ScoreError::UnsupportedChain(expected_chain_id))?;
     let actual_chain = chain_id(rpc).await?;
-    if actual_chain != CHAIN_ID {
+    if actual_chain != expected_chain_id {
         return Err(ScoreError::WrongChain {
             actual: actual_chain,
-            expected: CHAIN_ID,
+            expected: expected_chain_id,
         });
     }
     let finalized = finalized_block(rpc).await?;
@@ -108,12 +113,8 @@ pub async fn insurance_score_at<R: Rpc + ?Sized>(
     }
 
     Ok(InsuranceScoreSnapshot {
-        network: if CHAIN_ID == 11_155_111 {
-            "sepolia"
-        } else {
-            "mainnet"
-        },
-        chain_id: CHAIN_ID.to_string(),
+        network,
+        chain_id: expected_chain_id.to_string(),
         registry: registry.to_string(),
         account: account.to_string(),
         reference_block: finalized.number.to_string(),

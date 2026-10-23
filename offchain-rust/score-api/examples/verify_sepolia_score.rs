@@ -23,7 +23,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         name: "sepolia".to_owned(),
     };
 
-    let full = insurance_score_at(&rpc, registry, account).await?;
+    let full = insurance_score_at(&rpc, network.chain_id, registry, account).await?;
     let (first, checkpoint) =
         compute_incremental_score(&rpc, &network, registry, account, None).await?;
     let (second, _) =

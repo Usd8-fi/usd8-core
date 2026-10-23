@@ -41,7 +41,7 @@
         "lambda:TagResource",
         "lambda:ListTags"
       ],
-      "Resource": "arn:aws:lambda:eu-central-1:919437049909:function:usd8-score-api-sepolia"
+      "Resource": "arn:aws:lambda:eu-central-1:919437049909:function:usd8-score-api"
     },
     {
       "Sid": "ManageDedicatedScoreCheckpointTable",
@@ -63,8 +63,8 @@
         "logs:PutRetentionPolicy"
       ],
       "Resource": [
-        "arn:aws:logs:eu-central-1:919437049909:log-group:/aws/lambda/usd8-score-api-sepolia",
-        "arn:aws:logs:eu-central-1:919437049909:log-group:/aws/lambda/usd8-score-api-sepolia:*"
+        "arn:aws:logs:eu-central-1:919437049909:log-group:/aws/lambda/usd8-score-api",
+        "arn:aws:logs:eu-central-1:919437049909:log-group:/aws/lambda/usd8-score-api:*"
       ]
     },
     {

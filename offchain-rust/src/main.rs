@@ -27,7 +27,7 @@ use usd8_settlement::engine::{
     ScoreMode, SettlementRun, build_settlement, settlement_config_from_registry,
 };
 use usd8_settlement::incident_open::precheck_incident_open;
-use usd8_settlement::rpc::HttpRpc;
+use usd8_settlement::rpc::{HttpRpc, Rpc};
 
 const USAGE: &str = "usage:\n  usd8-settlement compute_settlement <incidentId> --registry <address> --rpc-url <url> [--raw-score|--bulk-score|--checkpoint <file>] [--output <file>]\n  usd8-settlement compute_settlement_tee <incidentId> --registry <address> --rpc-url <url> [--raw-score|--bulk-score|--checkpoint <file>] [--output <file>]\n  usd8-settlement detect_price_drop <insuredToken> --registry <address> --rpc-url <url> [--no-drpc-key|--drpc-key-env <name>] [--timeout-ms <ms>] [--output <file>]\n  usd8-settlement compute_insurance_score <userAddress> --registry <address> --rpc-url <url> [--no-drpc-key|--drpc-key-env <name>] [--timeout-ms <ms>] [--output <file>]\n  usd8-settlement pcr-hash <PCR0> <PCR1> <PCR2>\n\nEnvironment fallbacks: USD8_REGISTRY, ETH_RPC_URL, DRPC_KEY, SCORE_CHECKPOINT_PATH, SCORE_CHECKPOINT_KEY.";
 
@@ -384,11 +384,23 @@ fn prepare_local_query(
     Ok((rpc, registry, address, options.output))
 }
 
+/// The CLI verifies against whatever RPC the operator supplies, so the chain is
+/// taken from that RPC and must be one of the compiled-in supported networks.
+async fn supported_rpc_chain<R: Rpc + ?Sized>(rpc: &R) -> Result<u64, CliError> {
+    let chain = usd8_settlement::chain::chain_id(rpc)
+        .await
+        .map_err(|error| fatal(error.to_string()))?;
+    usd8_settlement::network::network_for_chain(chain)
+        .map(|network| network.chain_id)
+        .ok_or_else(|| fatal(format!("RPC chain {chain} is not a supported network")))
+}
+
 /// Replay the finalized insurance score and publish its existing JSON schema.
 async fn compute_insurance_score(args: &[String]) -> Result<i32, CliError> {
     let (rpc, registry, user, output) =
         prepare_local_query(args, "userAddress", "compute_insurance_score")?;
-    let snapshot = usd8_settlement::score::insurance_score_at(&rpc, registry, user)
+    let chain = supported_rpc_chain(&rpc).await?;
+    let snapshot = usd8_settlement::score::insurance_score_at(&rpc, chain, registry, user)
         .await
         .map_err(|error| fatal(error.to_string()))?;
     let artifact = serde_json::to_value(snapshot).map_err(|error| fatal(error.to_string()))?;
@@ -403,7 +415,8 @@ async fn detect_price_drop(args: &[String]) -> Result<i32, CliError> {
     // Historical CLI notes retained verbatim; detection below does not open or attest.
     //verify and open an incident.
     //build a nitro TEE with attestation.
-    let precheck = precheck_incident_open(&rpc, registry, insured_token)
+    let chain = supported_rpc_chain(&rpc).await?;
+    let precheck = precheck_incident_open(&rpc, chain, registry, insured_token)
         .await
         .map_err(|error| fatal(error.to_string()))?;
     let artifact = serde_json::to_value(precheck).map_err(|error| fatal(error.to_string()))?;
@@ -508,7 +521,8 @@ async fn prepare_settlement(
     } else {
         ScoreMode::Raw
     };
-    let config = settlement_config_from_registry(rpc.as_ref(), registry, &incident_id)
+    let chain = supported_rpc_chain(rpc.as_ref()).await?;
+    let config = settlement_config_from_registry(rpc.as_ref(), chain, registry, &incident_id)
         .await
         .map_err(|error| fatal(error.to_string()))?;
     let run = build_settlement(rpc, &config, incident_id, score_mode)

@@ -61,8 +61,9 @@ impl OpenPrechecker {
         body: &[u8],
         deadline: tokio::time::Instant,
     ) -> Result<(String, open_advisory_cache::Decision), OpenPrecheckError> {
-        let request = canonicalize_open_request(body, &self.configured_registry)
-            .map_err(|_| OpenPrecheckError::InvalidRequest)?;
+        let request =
+            canonicalize_open_request(body, configured_chain_id(), &self.configured_registry)
+                .map_err(|_| OpenPrecheckError::InvalidRequest)?;
         let CanonicalRequest::Open(request) = request else {
             return Err(OpenPrecheckError::InvalidRequest);
         };
@@ -70,13 +71,14 @@ impl OpenPrechecker {
             .map_err(|_| OpenPrecheckError::InvalidRequest)?;
         let source = open_advisory_rpc::Source {
             rpc: &self.rpc,
+            chain_id: configured_chain_id(),
             registry: self.registry,
             module: self.module,
             token: insured_token,
         };
         let namespace = format!(
             "{}:{}:{}:{}",
-            usd8_tee_job_api::configured_chain_id(),
+            configured_chain_id(),
             self.registry,
             self.module,
             insured_token
@@ -124,9 +126,7 @@ async fn settlement_preflight<R: usd8_settlement::rpc::Rpc + ?Sized>(
         block_by_number, chain_id, defi_insurance_at, finalized_block, incident_at,
         incident_claim_deadline_at,
     };
-    if chain_id(rpc).await.map_err(|_| ServiceError::Unavailable)?
-        != usd8_tee_job_api::configured_chain_id()
-    {
+    if chain_id(rpc).await.map_err(|_| ServiceError::Unavailable)? != configured_chain_id() {
         return Err(ServiceError::Unavailable);
     }
     let head = finalized_block(rpc)
@@ -809,7 +809,7 @@ async fn handle_inner(
                         }
                     };
                     let advisory = serde_json::json!({
-                        "schemaVersion": 1, "chainId": usd8_tee_job_api::configured_chain_id(),
+                        "schemaVersion": 1, "chainId": configured_chain_id(),
                         "registry": open_prechecker.registry.to_string(), "defiInsurance": open_prechecker.module.to_string(),
                         "insuredToken": token, "stale": !decision.fresh, "displayOnly": true,
                         "snapshot": decision.advisory,
@@ -909,8 +909,37 @@ async fn handle_inner(
     }
 }
 
+/// The chain this Lambda lane serves, from `USD8_CHAIN_ID`. The binary is the same
+/// for every lane; the value must be one of the release's supported chains.
+static CHAIN_ID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+fn init_chain_id(value: &str) -> Result<(), Error> {
+    let chain_id = value
+        .parse::<u64>()
+        .ok()
+        .filter(|chain_id| usd8_tee_job_api::is_supported_chain(*chain_id))
+        .ok_or("USD8_CHAIN_ID must be a supported chain ID")?;
+    if CHAIN_ID.set(chain_id).is_err() && CHAIN_ID.get() != Some(&chain_id) {
+        return Err("USD8_CHAIN_ID was already initialized differently".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(test))]
+fn configured_chain_id() -> u64 {
+    *CHAIN_ID
+        .get()
+        .expect("USD8_CHAIN_ID is initialized before any request is served")
+}
+
+#[cfg(test)]
+fn configured_chain_id() -> u64 {
+    *CHAIN_ID.get_or_init(|| 1)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Error> {
+    init_chain_id(&required("USD8_CHAIN_ID")?)?;
     let region = required("AWS_REGION")?;
     let bucket = required("USD8_JOB_BUCKET")?;
     let secret = BASE64
@@ -960,7 +989,7 @@ async fn main() -> Result<(), Error> {
                 100,
             )?,
             usd8_tee_job_api::settlement_verifier::PromotionPolicy {
-                chain_id: usd8_tee_job_api::configured_chain_id(),
+                chain_id: configured_chain_id(),
                 registry: open_prechecker.registry,
                 defi_insurance: Address::from_str(&defi_insurance)
                     .map_err(|_| "USD8_DEFI_INSURANCE is invalid")?,
@@ -971,6 +1000,7 @@ async fn main() -> Result<(), Error> {
     let app = Arc::new(
         App::new(
             AppConfig {
+                chain_id: configured_chain_id(),
                 registry,
                 defi_insurance: defi_insurance.clone(),
                 job_secret: secret,
@@ -1388,7 +1418,7 @@ mod tests {
                     if self.wrong_chain {
                         999
                     } else {
-                        usd8_tee_job_api::configured_chain_id()
+                        super::configured_chain_id()
                     }
                 ))),
                 "eth_getBlockByNumber" => {

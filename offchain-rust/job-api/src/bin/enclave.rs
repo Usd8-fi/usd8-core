@@ -119,9 +119,8 @@ mod linux {
         MAX_SECRET_ACCESS_KEY_BYTES, MAX_SESSION_TOKEN_BYTES, MAX_WIRE_REQUEST_BYTES,
         TerminalEnvelope, canonicalize_open_request, canonicalize_request, connect_proxy_port,
         decrypt_kms_recipient_envelope, enclave_timeout_seconds, extract_attested_digest,
-        parse_kms_recipient_cms, read_frame_async, settlement_rpc_requires_drpc_key,
-        settlement_rpc_url, sign_digest, stored_request_is_live, verify_job_request_binding,
-        write_frame_async,
+        parse_kms_recipient_cms, read_frame_async, sign_digest, stored_request_is_live,
+        verify_job_request_binding, write_frame_async,
     };
     use zeroize::{Zeroize, Zeroizing};
 
@@ -162,6 +161,24 @@ mod linux {
         "USD8_REGISTRY must be fixed at compile time for the enclave"
     );
 
+    /// The signer baked for `chain_id` (Dockerfile ARG -> ENV, so it is measured into
+    /// PCR0). Each chain has its own signer and KMS-wrapped key; a job may only be
+    /// signed by the key of the chain it targets.
+    fn expected_signer(chain_id: u64) -> Result<String, Error> {
+        let name = match usd8_settlement::network::network_for_chain(chain_id) {
+            Some(network) => network.name.to_ascii_uppercase(),
+            None => return Err("UNSUPPORTED_CHAIN".into()),
+        };
+        let signer = env::var(format!("USD8_EXPECTED_SIGNER_{name}"))
+            .map_err(|_| "expected signer missing")?
+            .to_ascii_lowercase();
+        let hex = signer.strip_prefix("0x").ok_or("invalid expected signer")?;
+        if hex.len() != 40 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("invalid expected signer".into());
+        }
+        Ok(signer)
+    }
+
     fn validate(request: &JobWireRequest) -> Result<(Vec<u8>, Vec<u8>), Error> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         if !stored_request_is_live(&request.stored_request, now) {
@@ -177,12 +194,14 @@ mod linux {
                 &serde_json::to_vec(&json!({
                     "incidentId": settlement.incident_id,
                 }))?,
+                settlement.chain_id,
                 EXPECTED_REGISTRY,
             )?,
             CanonicalRequest::Open(open) => canonicalize_open_request(
                 &serde_json::to_vec(&json!({
                     "insuredToken": open.insured_token,
                 }))?,
+                open.chain_id,
                 EXPECTED_REGISTRY,
             )?,
         };
@@ -350,13 +369,16 @@ mod linux {
     async fn compute(request: &JobWireRequest, drpc_key: &str) -> Result<serde_json::Value, Error> {
         let request_timeout =
             Duration::from_secs(enclave_timeout_seconds(&request.stored_request.request));
-        let rpc_key = settlement_rpc_requires_drpc_key().then_some(drpc_key);
+        // The network table decides whether the dRPC credential is forwarded; a
+        // keyless network never receives it.
+        let chain_id = request.stored_request.request.chain_id();
+        let rpc_key = Some(drpc_key);
         match &request.stored_request.request {
             CanonicalRequest::Settlement(settlement) => {
                 let result = timeout(
                     request_timeout,
                     usd8_settlement::attested_runtime::settlement_artifact(
-                        settlement_rpc_url(),
+                        chain_id,
                         rpc_key,
                         &settlement.registry,
                         &settlement.incident_id,
@@ -374,11 +396,11 @@ mod linux {
             CanonicalRequest::Open(open) => timeout(
                 request_timeout,
                 usd8_settlement::attested_runtime::incident_open_artifact(
-                    settlement_rpc_url(),
+                    chain_id,
                     rpc_key,
                     &open.registry,
                     &open.insured_token,
-                    &env::var("USD8_EXPECTED_SIGNER")?,
+                    &expected_signer(chain_id)?,
                     usd8_settlement::attested_runtime::AttestedRuntimeOptions {
                         proxy_url: Some("http://127.0.0.1:8080"),
                         maximum_artifact_bytes: MAX_ARTIFACT_BYTES,
@@ -468,9 +490,8 @@ mod linux {
         }
         let signature = sign_digest(&private_key, &digest).map_err(|_| "SIGNER_FAILED")?;
         private_key.zeroize();
-        let expected_signer = env::var("USD8_EXPECTED_SIGNER")
-            .map_err(|_| "SIGNER_FAILED")?
-            .to_ascii_lowercase();
+        let expected_signer = expected_signer(request.stored_request.request.chain_id())
+            .map_err(|_| "SIGNER_FAILED")?;
         if signature.signer != expected_signer {
             return Err("signer address mismatch".into());
         }

@@ -8,7 +8,6 @@ license = "BUSL-1.1"
 
 [features]
 default = []
-sepolia = ["usd8-settlement/sepolia"]
 lambda = [
   "dep:aws-config",
   "dep:aws-sdk-dynamodb",

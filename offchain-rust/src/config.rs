@@ -5,10 +5,6 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 pub const CONFIG_VERSION: &str = "5.0.0";
-#[cfg(not(feature = "sepolia"))]
-pub const CHAIN_ID: u64 = 1;
-#[cfg(feature = "sepolia")]
-pub const CHAIN_ID: u64 = 11_155_111;
 pub const MAX_LOG_RANGE: u64 = 1_000;
 pub const LOG_RESULT_CAP: usize = 1_000;
 pub const MAX_LOG_RESULT_CAP: u64 = LOG_RESULT_CAP as u64;
@@ -19,6 +15,8 @@ pub enum ConfigError {
     ZeroRegistry,
     #[error("defiInsurance address is zero")]
     ZeroDefiInsurance,
+    #[error("chain {0} is not in the supported network table")]
+    UnsupportedChain(u64),
     #[error("booster boostBps must be a nonzero uint16: {0}")]
     InvalidBoosterBoostBps(u64),
     #[error("maxOracleStaleness must be positive")]
@@ -58,6 +56,7 @@ struct Commitment<'a> {
 
 impl BootstrapConfig {
     pub fn derived(
+        chain_id: u64,
         registry: Address,
         defi_insurance: Address,
         booster_id: u64,
@@ -65,6 +64,9 @@ impl BootstrapConfig {
         asset_usd_feed: BTreeMap<Address, Address>,
         max_oracle_staleness: u64,
     ) -> Result<Self, ConfigError> {
+        if crate::network::network_for_chain(chain_id).is_none() {
+            return Err(ConfigError::UnsupportedChain(chain_id));
+        }
         if registry.is_zero() {
             return Err(ConfigError::ZeroRegistry);
         }
@@ -85,7 +87,7 @@ impl BootstrapConfig {
         }
         Ok(Self {
             version: CONFIG_VERSION,
-            chain_id: CHAIN_ID,
+            chain_id,
             registry,
             defi_insurance,
             booster_id,

@@ -16,6 +16,7 @@ pub mod engine;
 pub mod ffi;
 pub mod incident_open;
 mod json;
+pub mod network;
 pub mod rpc;
 pub mod score;
 pub mod tee;

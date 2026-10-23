@@ -17,7 +17,8 @@ import urllib.parse
 import urllib.request
 from typing import Any, NoReturn, Optional
 
-RELEASE_NETWORKS = {("mainnet", 1), ("sepolia", 11155111)}
+# One release serves exactly these networks; each lane selects one via USD8_CHAIN_ID.
+RELEASE_NETWORKS = (("mainnet", 1), ("sepolia", 11155111))
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 HEX96 = re.compile(r"^[0-9a-fA-F]{96}$")
 ADDRESS = re.compile(r"^0x[0-9a-fA-F]{40}$")
@@ -194,6 +195,7 @@ def verify_job_environment_schema(environment: Any) -> None:
         "USD8_REGISTRY", "USD8_DEFI_INSURANCE", "USD8_JOB_BUCKET", "USD8_TEE_AMI_ID",
         "USD8_TEE_INSTANCE_TYPE", "USD8_TEE_INSTANCE_PROFILE", "USD8_TEE_SUBNET_ID",
         "USD8_TEE_SECURITY_GROUP_ID", "USD8_MAX_ACTIVE_WORKERS", "USD8_MAX_STARTS_PER_HOUR",
+        "USD8_CHAIN_ID",
     }
     optional = {"USD8_TEE_MAX_AGE_SECONDS", "USD8_EC2_RECONCILIATION_BOUND_SECONDS",
                 "USD8_PRECHECK_DRPC_KEY_PARAMETER"}
@@ -201,6 +203,8 @@ def verify_job_environment_schema(environment: Any) -> None:
             or set(environment) - required - optional
             or any(not isinstance(value, str) for value in environment.values())):
         fail("Lambda environment manifest is incomplete or unknown")
+    if environment["USD8_CHAIN_ID"] not in {str(chain) for _, chain in RELEASE_NETWORKS}:
+        fail("Lambda USD8_CHAIN_ID is not a release network")
     for key in ("USD8_REGISTRY", "USD8_DEFI_INSURANCE"):
         value = environment[key]
         if not ADDRESS.fullmatch(value) or int(value, 16) == 0:
@@ -607,8 +611,39 @@ def abi_word(value: Any, label: str) -> str:
     return value.lower()
 
 
+def verify_release_networks(manifest: dict[str, Any]) -> None:
+    networks = manifest.get("networks")
+    if not isinstance(networks, list) or [
+        (entry.get("network"), entry.get("chainId")) if isinstance(entry, dict) else None
+        for entry in networks
+    ] != list(RELEASE_NETWORKS):
+        fail("release networks must be exactly mainnet (chain ID 1) and Sepolia (chain ID 11155111)")
+    signers = []
+    for entry in networks:
+        if set(entry) != {"network", "chainId", "signer"}:
+            fail("release network entry has unknown fields")
+        signer = str(entry["signer"])
+        if not ADDRESS.fullmatch(signer) or int(signer, 16) == 0:
+            fail("network signer is invalid")
+        signers.append(signer.lower())
+    if len(set(signers)) != len(signers):
+        fail("each network must use a distinct signer")
+
+
+def lane_network(manifest: dict[str, Any]) -> dict[str, Any]:
+    """The network a final (lane-bound) manifest deploys, from its Lambda USD8_CHAIN_ID."""
+    if "aws" not in manifest:
+        fail("lane network requires a final manifest")
+    chain = int(manifest["aws"]["lambdaEnvironment"]["USD8_CHAIN_ID"])
+    for entry in manifest["networks"]:
+        if entry["chainId"] == chain:
+            return entry
+    fail("Lambda USD8_CHAIN_ID is not a release network")
+
+
 def verify_live_chain(manifest: dict[str, Any], rpc_url: str) -> None:
-    expected_chain = manifest["chainId"]
+    network = lane_network(manifest)
+    expected_chain = network["chainId"]
     chain_id = rpc_json(rpc_url, "eth_chainId", [])
     if not isinstance(chain_id, str) or not re.fullmatch(r"0x[0-9a-fA-F]+", chain_id):
         fail("live chain ID is malformed")
@@ -640,7 +675,7 @@ def verify_live_chain(manifest: dict[str, Any], rpc_url: str) -> None:
     if not isinstance(defi_insurance_code, str) or not re.fullmatch(r"0x(?:[0-9a-fA-F]{2})+", defi_insurance_code):
         fail("live DefiInsurance has no bytecode")
 
-    signer = manifest["signer"].lower()
+    signer = network["signer"].lower()
     is_signer = abi_word(
         rpc_json(
             rpc_url,
@@ -889,12 +924,11 @@ def verify(
         fail("release must use pinned rustc 1.94.1")
     if not re.fullmatch(r"[^\s]+@sha256:[0-9a-f]{64}", str(toolchain.get("enclaveBaseImage", ""))):
         fail("enclave base image is not digest-pinned")
-    if (manifest.get("network"), manifest.get("chainId")) not in RELEASE_NETWORKS:
-        fail("release network must be mainnet (chain ID 1) or Sepolia (chain ID 11155111)")
+    if any(key in manifest for key in ("network", "chainId", "signer")):
+        fail("single-network release fields are obsolete; use networks")
+    verify_release_networks(manifest)
     if not ADDRESS.fullmatch(str(manifest.get("registry", ""))) or int(manifest["registry"], 16) == 0:
         fail("registry is invalid")
-    if not ADDRESS.fullmatch(str(manifest.get("signer", ""))) or int(manifest["signer"], 16) == 0:
-        fail("signer is invalid")
     measurements = manifest.get("Measurements", {})
     if measurements.get("HashAlgorithm") != "Sha384" or not all(
         HEX96.fullmatch(str(measurements.get(name, ""))) for name in ("PCR0", "PCR1", "PCR2")

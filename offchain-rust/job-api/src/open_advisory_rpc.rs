@@ -3,6 +3,7 @@ use async_trait::async_trait;
 use usd8_settlement::{Address, rpc::Rpc};
 pub struct Source<'a, R: Rpc + ?Sized> {
     pub rpc: &'a R,
+    pub chain_id: u64,
     pub registry: Address,
     pub module: Address,
     pub token: Address,
@@ -19,8 +20,7 @@ impl<R: Rpc + ?Sized> Source<'_, R> {
         if self.registry.is_zero()
             || self.module.is_zero()
             || self.token.is_zero()
-            || chain_id(self.rpc).await.map_err(unavailable)?
-                != usd8_tee_job_api::configured_chain_id()
+            || chain_id(self.rpc).await.map_err(unavailable)? != self.chain_id
         {
             return Err(CheckError::Unavailable);
         }
@@ -135,7 +135,7 @@ impl<R: Rpc + ?Sized> AdvisorySource for Source<'_, R> {
     }
     async fn refresh(&self) -> Result<Semantic, CheckError> {
         use usd8_settlement::incident_open::{IncidentOpenError, precheck_incident_open};
-        match precheck_incident_open(self.rpc, self.registry, self.token).await {
+        match precheck_incident_open(self.rpc, self.chain_id, self.registry, self.token).await {
             Ok(result) if result.defi_insurance == self.module.to_string() => {
                 Ok(Semantic::Qualifying {
                     reference_block: result.reference_block,

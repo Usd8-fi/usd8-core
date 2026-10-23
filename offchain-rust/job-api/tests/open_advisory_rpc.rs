@@ -26,7 +26,7 @@ impl usd8_settlement::rpc::Rpc for Rpc {
         params: Value,
     ) -> Result<Value, usd8_settlement::rpc::RpcError> {
         Ok(match method {
-            "eth_chainId" => json!(format!("0x{:x}", usd8_tee_job_api::configured_chain_id())),
+            "eth_chainId" => json!(format!("0x{:x}", 1_u64)),
             "eth_getBlockByNumber" => {
                 json!({"number":"0x3e8","timestamp":"0x1000","hash":format!("0x{}", "11".repeat(32))})
             }
@@ -106,6 +106,7 @@ async fn live_configuration_commitment_changes_and_active_incident_fails_closed(
     };
     let source = open_advisory_rpc::Source {
         rpc: &rpc,
+        chain_id: 1,
         registry: REG.parse().unwrap(),
         module: MODULE.parse().unwrap(),
         token: TOKEN.parse().unwrap(),

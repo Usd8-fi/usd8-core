@@ -311,7 +311,7 @@ class ReleaseSecurityTest(unittest.TestCase):
         import test_release_manifest as fixtures
         fixture = fixtures.ReleaseManifestTest()
         m = fixture.chain_manifest()
-        m["aws"] = {"lambdaEnvironment": {"USD8_DEFI_INSURANCE": "0x" + "d" * 40}}
+        m["aws"] = {"lambdaEnvironment": {"USD8_DEFI_INSURANCE": "0x" + "d" * 40, "USD8_CHAIN_ID": "11155111"}}
         with mock.patch.object(V, "rpc_json", side_effect=fixture.chain_rpc(m)):
             with self.assertRaisesRegex(SystemExit, "module environment"):
                 V.verify_live_chain(m, "https://fixture.invalid")
@@ -336,7 +336,8 @@ class ReleaseSecurityTest(unittest.TestCase):
 
     def test_optional_reconciliation_bound_is_positive_safe_integer(self):
         env = {**manifest()["aws"]["lambdaEnvironment"], "USD8_REGISTRY": "0x" + "a" * 40,
-            "USD8_DEFI_INSURANCE": "0x" + "b" * 40, "USD8_MAX_ACTIVE_WORKERS": "4", "USD8_MAX_STARTS_PER_HOUR": "16"}
+            "USD8_DEFI_INSURANCE": "0x" + "b" * 40, "USD8_MAX_ACTIVE_WORKERS": "4", "USD8_MAX_STARTS_PER_HOUR": "16",
+            "USD8_CHAIN_ID": "1"}
         V.verify_job_environment_schema(env)
         key = "USD8_EC2_RECONCILIATION_BOUND_SECONDS"
         for value in ("1", "9007199254740991"):
@@ -347,11 +348,13 @@ class ReleaseSecurityTest(unittest.TestCase):
 
     def test_job_security_environment_is_explicit_and_bounded(self):
         env = {**manifest()["aws"]["lambdaEnvironment"], "USD8_REGISTRY": "0x" + "a" * 40,
-            "USD8_DEFI_INSURANCE": "0x" + "b" * 40, "USD8_MAX_ACTIVE_WORKERS": "4", "USD8_MAX_STARTS_PER_HOUR": "16"}
+            "USD8_DEFI_INSURANCE": "0x" + "b" * 40, "USD8_MAX_ACTIVE_WORKERS": "4", "USD8_MAX_STARTS_PER_HOUR": "16",
+            "USD8_CHAIN_ID": "1"}
         V.verify_job_environment_schema(env)
         V.verify_job_environment_schema({**env, "USD8_MAX_ACTIVE_WORKERS": "0"})
         for key, value in (("USD8_MAX_ACTIVE_WORKERS", "129"), ("USD8_MAX_ACTIVE_WORKERS", "-1"), ("USD8_MAX_STARTS_PER_HOUR", "0"),
-                           ("USD8_DEFI_INSURANCE", "0x" + "0" * 40), ("UNEXPECTED", "secret-not-to-print")):
+                           ("USD8_DEFI_INSURANCE", "0x" + "0" * 40), ("UNEXPECTED", "secret-not-to-print"),
+                           ("USD8_CHAIN_ID", "5"), ("USD8_CHAIN_ID", "01")):
             with self.subTest(key=key), self.assertRaises(SystemExit) as error:
                 V.verify_job_environment_schema({**env, key: value})
             self.assertNotIn("secret-not-to-print", str(error.exception))

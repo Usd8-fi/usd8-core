@@ -116,10 +116,16 @@ class ReleaseManifestTest(unittest.TestCase):
 
     def chain_manifest(self) -> dict:
         return {
-            "chainId": 11155111,
+            "networks": [
+                {"chainId": 1, "network": "mainnet", "signer": "0x" + "d" * 40},
+                {"chainId": 11155111, "network": "sepolia", "signer": "0x" + "b" * 40},
+            ],
             "registry": "0x" + "9" * 40,
             "teePcrHash": "0x" + "a" * 64,
-            "signer": "0x" + "b" * 40,
+            "aws": {"lambdaEnvironment": {
+                "USD8_CHAIN_ID": "11155111",
+                "USD8_DEFI_INSURANCE": "0x" + "c" * 40,
+            }},
         }
 
     def chain_rpc(self, manifest: dict, *, pcr: Optional[str] = None, signer_authorized: bool = True):
@@ -127,7 +133,7 @@ class ReleaseManifestTest(unittest.TestCase):
 
         def request(_rpc_url: str, method: str, params: list):
             if method == "eth_chainId":
-                return hex(manifest["chainId"])
+                return hex(int(manifest["aws"]["lambdaEnvironment"]["USD8_CHAIN_ID"]))
             if method == "eth_getCode":
                 self.assertIn(params[0].lower(), {manifest["registry"].lower(), defi_insurance})
                 self.assertEqual(params[1], "latest")
@@ -144,7 +150,7 @@ class ReleaseManifestTest(unittest.TestCase):
             self.assertEqual(request_data["to"], defi_insurance)
             self.assertEqual(
                 request_data["data"],
-                VERIFY_MODULE.IS_TEE_SIGNER_SELECTOR + "0" * 24 + manifest["signer"][2:],
+                VERIFY_MODULE.IS_TEE_SIGNER_SELECTOR + "0" * 24 + "b" * 40,
             )
             return "0x" + "0" * 63 + ("1" if signer_authorized else "0")
 
@@ -354,11 +360,12 @@ class ReleaseManifestTest(unittest.TestCase):
                 "PCR2": "8" * 96,
             },
             "recipientAttestation": {"PCR3": PCR3},
-            "chainId": 11155111,
-            "network": "sepolia",
+            "networks": [
+                {"chainId": 1, "network": "mainnet", "signer": "0x" + "d" * 40},
+                {"chainId": 11155111, "network": "sepolia", "signer": "0x" + "b" * 40},
+            ],
             "registry": "0x" + "9" * 40,
             "teePcrHash": TEE_PCR_HASH,
-            "signer": "0x" + "b" * 40,
             "artifacts": entries,
         }
         path = root / "release-manifest.json"
@@ -405,14 +412,21 @@ class ReleaseManifestTest(unittest.TestCase):
             root = pathlib.Path(directory)
             manifest_path = self.make_release(root)
             manifest = json.loads(manifest_path.read_text())
-            manifest["network"] = "mainnet"
-            manifest["chainId"] = 11155111
-            manifest_path.write_text(json.dumps(manifest))
-
-            result = self.run_verify(manifest_path)
-
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("Sepolia", result.stderr)
+            for mutate, message in (
+                (lambda m: m["networks"].pop(), "Sepolia"),
+                (lambda m: m["networks"][1].update(chainId=5), "Sepolia"),
+                (lambda m: m["networks"].reverse(), "Sepolia"),
+                (lambda m: m["networks"][1].update(signer=m["networks"][0]["signer"]), "distinct signer"),
+                (lambda m: m["networks"][0].update(signer="0x" + "0" * 40), "signer is invalid"),
+                (lambda m: m.update(chainId=1), "obsolete"),
+            ):
+                with self.subTest(message=message):
+                    mutated = json.loads(json.dumps(manifest))
+                    mutate(mutated)
+                    manifest_path.write_text(json.dumps(mutated))
+                    result = self.run_verify(manifest_path)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(message, result.stderr)
 
     def test_rejects_tee_pcr_hash_that_does_not_match_eif_measurements(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

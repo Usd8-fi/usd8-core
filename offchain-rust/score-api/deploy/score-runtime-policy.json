@@ -8,7 +8,7 @@
         "logs:CreateLogStream",
         "logs:PutLogEvents"
       ],
-      "Resource": "arn:aws:logs:eu-central-1:919437049909:log-group:/aws/lambda/usd8-score-api-sepolia:*"
+      "Resource": "arn:aws:logs:eu-central-1:919437049909:log-group:/aws/lambda/usd8-score-api:*"
     },
     {
       "Sid": "UseDedicatedScoreCheckpointTable",
