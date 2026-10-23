@@ -32,7 +32,7 @@ serde_json = "=1.0.150"
 sha2 = "=0.10.9"
 futures-util = "=0.3.33"
 thiserror = "=2.0.18"
-tokio = { version = "=1.53.1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "=1.53.3", features = ["macros", "rt-multi-thread"] }
 usd8-score-core = { path = "../score-core" }
 usd8-settlement = { path = ".." }
 

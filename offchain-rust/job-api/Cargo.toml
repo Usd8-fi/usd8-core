@@ -102,7 +102,7 @@ serde_bytes = { version = "=0.11.19", optional = true }
 sha2 = "=0.10.9"
 sha3 = "=0.10.8"
 thiserror = "=2.0.18"
-tokio = { version = "=1.53.1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "time"] }
+tokio = { version = "=1.53.3", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "time"] }
 tokio-vsock = { version = "=0.7.2", optional = true }
 usd8-settlement = { path = "..", optional = true }
 zeroize = { version = "=1.9.0", features = ["derive"], optional = true }
@@ -113,7 +113,7 @@ aws-nitro-enclaves-nsm-api = { version = "=0.5.2", optional = true }
 [dev-dependencies]
 alloy-primitives = "=1.7.2"
 alloy-sol-types = "=1.7.2"
-tokio = { version = "=1.53.1", features = ["io-util", "macros", "rt-multi-thread", "sync"] }
+tokio = { version = "=1.53.3", features = ["io-util", "macros", "rt-multi-thread", "sync"] }
 
 [profile.release]
 lto = "thin"
