@@ -69,6 +69,12 @@ on Sepolia; nothing is rebuilt for mainnet.
    allowlist, publish the Lambda version, then switch the `live` alias and have
    the operator sign `Registry.setTeePcrHash(<same teePcrHash>)` on mainnet back to
    back. The previous AMI/alias version is the rollback.
+4. **HTTP API routes.** Each lane's HTTP API lists its routes explicitly; a new
+   Lambda route does nothing until the API has it. Both APIs need `POST /jobs/open`,
+   `POST /jobs/open/check`, `POST /jobs/settlement`, `GET /jobs/{jobId}` and
+   `GET /settlements/{chainId}/{registry}/{defiInsurance}/{incidentId}/{root}`, all
+   on the lane's Lambda integration. Add any missing route before switching the
+   frontend that calls it.
 
 Both `setTeePcrHash` calls carry the **same value from the same manifest**. After
 promotion the two Registries report identical `teePcrHash`; differing values mean
