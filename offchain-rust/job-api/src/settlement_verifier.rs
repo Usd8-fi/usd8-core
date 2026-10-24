@@ -211,7 +211,7 @@ pub fn verify_candidate(
     require(matches!(signature[64], 27 | 28), "signature v")?;
     let sig = Signature::from_slice(&signature[..64])
         .map_err(|_| VerificationError::Invalid("signature scalars"))?;
-    require(sig.normalize_s().is_none(), "high-s signature")?;
+    require(sig.normalize_s() == sig, "high-s signature")?;
     let key = VerifyingKey::recover_from_prehash(
         &bytes(&Value::String(digest.clone()), 32)?,
         &sig,
@@ -219,7 +219,7 @@ pub fn verify_candidate(
             .ok_or(VerificationError::Invalid("recovery id"))?,
     )
     .map_err(|_| VerificationError::Invalid("signature recovery"))?;
-    let public = key.to_encoded_point(false);
+    let public = key.to_sec1_point(false);
     let recovered = Keccak256::digest(&public.as_bytes()[1..]);
     let signer = Address::from_bytes(recovered[12..].try_into().expect("20 bytes"));
     // Metadata can detect corruption; it never grants authority.

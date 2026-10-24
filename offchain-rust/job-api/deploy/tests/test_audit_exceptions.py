@@ -10,7 +10,7 @@ import tempfile
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[4]
-APPROVED = {"RUSTSEC-2021-0127", "RUSTSEC-2024-0388", "RUSTSEC-2024-0436"}
+APPROVED = {"RUSTSEC-2021-0127", "RUSTSEC-2024-0388", "RUSTSEC-2024-0436", "RUSTSEC-2026-0387"}
 
 
 class AuditExceptions(unittest.TestCase):
@@ -28,13 +28,13 @@ class AuditExceptions(unittest.TestCase):
         self.assertEqual(len(values), len(expected))
 
     def test_config_validation_rejects_additional_policy_and_malformed_lists(self):
-        valid = '[advisories]\nignore = ["RUSTSEC-2021-0127", "RUSTSEC-2024-0388", "RUSTSEC-2024-0436"]\n'
+        valid = '[advisories]\nignore = ["RUSTSEC-2021-0127", "RUSTSEC-2024-0388", "RUSTSEC-2024-0436", "RUSTSEC-2026-0387"]\n'
         bad_configs = (
             valid + '[yanked]\nenabled = false\n',
             valid + '[target]\nos = "macos"\n',
             valid + '[database]\nfetch = false\n',
             valid + 'ignore = []\n',
-            valid.replace('"RUSTSEC-2024-0436"]', '"RUSTSEC-2024-0436", "RUSTSEC-2023-0071"]'),
+            valid.replace('"RUSTSEC-2026-0387"]', '"RUSTSEC-2026-0387", "RUSTSEC-2023-0071"]'),
             valid.replace('"RUSTSEC-2024-0436"', '"RUSTSEC-2024-0388"'),
             valid.replace(', "RUSTSEC', ' "RUSTSEC'),
         )
@@ -67,6 +67,10 @@ class AuditExceptions(unittest.TestCase):
             fake.write_text(
                 f"#!{sys.executable}\n"
                 "import json, os, pathlib, sys\n"
+                "if sys.argv[2] == 'tree':\n"
+                "    graph = pathlib.Path(sys.argv[-1]).parent.name\n"
+                "    print(json.loads(os.environ.get('AUDIT_TEST_TREES', '{}')).get(graph, 'serde v1.0.0'))\n"
+                "    sys.exit(0)\n"
                 "record = {'argv': sys.argv[1:], 'config': pathlib.Path('.cargo/audit.toml').read_text()}\n"
                 "with open(os.environ['AUDIT_TEST_LOG'], 'a') as out: out.write(json.dumps(record) + '\\n')\n"
                 "graph = pathlib.Path(sys.argv[-1]).parent.name\n"
@@ -101,10 +105,37 @@ class AuditExceptions(unittest.TestCase):
                 '+1.94.1', 'audit', '--deny', 'warnings',
                 '--ignore', 'RUSTSEC-2021-0127',
                 '--ignore', 'RUSTSEC-2024-0388', '--ignore', 'RUSTSEC-2024-0436',
+                '--ignore', 'RUSTSEC-2026-0387',
                 '--file', str((ROOT / 'offchain-rust' / graph / 'Cargo.lock').resolve()),
             ])
         self.assertEqual((home / 'audit.toml').read_text(), ambient)
         self.assertEqual((base / '.cargo/audit.toml').read_text(), ambient)
+
+    def test_build_path_gate_fails_when_a_vulnerable_lockfile_only_package_is_built(self):
+        helper = ROOT / "offchain-rust/job-api/deploy/audit-dependencies.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            fake = base / "cargo"
+            fake.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, pathlib, sys\n"
+                "if sys.argv[2] == 'tree':\n"
+                "    graph = pathlib.Path(sys.argv[-1]).parent.name\n"
+                "    print(json.loads(os.environ['AUDIT_TEST_TREES']).get(graph, 'serde v1.0.0'))\n"
+                "sys.exit(0)\n"
+            )
+            fake.chmod(0o755)
+            env = dict(os.environ, PATH=str(base) + os.pathsep + os.environ['PATH'])
+            for tree, status in (
+                ("crypto-bigint v0.7.6\nk256 v0.14.0", 0),
+                ("crypto-bigint v0.5.5\nk256 v0.13.4", 1),
+                ("crypto-bigint v0.7.5", 1),
+            ):
+                with self.subTest(tree=tree):
+                    env['AUDIT_TEST_TREES'] = json.dumps({"job-api": tree})
+                    result = subprocess.run([sys.executable, str(helper)], cwd=base, env=env,
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, status, result.stdout + result.stderr)
 
     def test_ci_and_release_use_one_controlled_four_graph_gate(self):
         deploy = ROOT / "offchain-rust/job-api/deploy"

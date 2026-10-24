@@ -7,8 +7,9 @@ The operator explicitly approved these maintenance-warning exceptions during F-0
 | RUSTSEC-2021-0127 | serde_cbor 0.11.2 | Retain official AWS NSM SDK 0.5.2, whose latest inspected release still requires this unmaintained serializer. This is a maintenance notice, not a reported vulnerability. Explicitly accepted by the operator after the additional notice was exposed. |
 | RUSTSEC-2024-0388 | derivative 2.2.0 | Unmaintained proc-macro; advisory lists no patched version. Retained where required by the resolved graph. |
 | RUSTSEC-2024-0436 | paste 1.0.15 | Unmaintained macro crate; advisory lists no patched version. Retained where required by the resolved graph. |
+| RUSTSEC-2026-0387 | crypto-bigint 0.5.5 | **Vulnerability, lockfile-only.** Job-api signs and verifies with k256 0.14.0 (crypto-bigint 0.7.6, patched). alloy-primitives 1.7.x still declares k256 0.13 as an *optional* dependency, so crypto-bigint 0.5.5 stays in every lockfile although no workspace feature enables it. `audit-dependencies.py` resolves each graph with all features and all targets and fails if any crypto-bigint below 0.7.6 is built. Approved by the operator on 2026-10-24; remove when alloy-primitives moves to k256 0.14. |
 
-No vulnerability advisory, other maintenance warning, or yanked package is exempted. Review these exceptions whenever dependencies change; remove an exception when upstream migration eliminates its package. Acceptance of maintenance risk is not proof of dependency security.
+No other vulnerability advisory, maintenance warning, or yanked package is exempted. Review these exceptions whenever dependencies change; remove an exception when upstream migration eliminates its package. Acceptance of maintenance risk is not proof of dependency security.
 
 ## Fixed dependencies—not audit exceptions
 
@@ -29,10 +30,10 @@ python3 offchain-rust/job-api/deploy/audit-dependencies.py
 CI and release build/quality gates invoke this helper. It audits core, job-api, score-api, and score-core lockfiles independently, continues after an audit failure, and returns nonzero if any graph fails. Each invocation uses:
 
 ```sh
-cargo +1.94.1 audit --deny warnings --ignore RUSTSEC-2021-0127 --ignore RUSTSEC-2024-0388 --ignore RUSTSEC-2024-0436 --file /absolute/path/to/Cargo.lock
+cargo +1.94.1 audit --deny warnings --ignore RUSTSEC-2021-0127 --ignore RUSTSEC-2024-0388 --ignore RUSTSEC-2024-0436 --ignore RUSTSEC-2026-0387 --file /absolute/path/to/Cargo.lock
 ```
 
-There are no target filters, stale-database allowances, skipped yanked checks, or additional ignores. The absolute lockfile path selects the graph without regenerating it. Audits run in a private temporary working directory with `.cargo/audit.toml` containing `[advisories]` and `ignore = []`.
+It then runs a build-path gate (`cargo tree --all-features --target all`) per graph that fails if a lockfile-only vulnerable package is actually built. There are no target filters, stale-database allowances, skipped yanked checks, or additional ignores. The absolute lockfile path selects the graph without regenerating it. Audits run in a private temporary working directory with `.cargo/audit.toml` containing `[advisories]` and `ignore = []`.
 
 ### Why isolate the working directory?
 

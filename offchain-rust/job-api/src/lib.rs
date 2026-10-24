@@ -214,7 +214,7 @@ pub fn ethereum_address(private_key: &[u8]) -> Result<String, SigningError> {
 
     let signing_key =
         SigningKey::from_slice(private_key).map_err(|_| SigningError::InvalidPrivateKey)?;
-    let public_key = signing_key.verifying_key().to_encoded_point(false);
+    let public_key = signing_key.verifying_key().to_sec1_point(false);
     let digest = Keccak256::digest(&public_key.as_bytes()[1..]);
     Ok(format!("0x{}", hex::encode(&digest[12..])))
 }
@@ -225,10 +225,10 @@ pub fn sign_digest(private_key: &[u8], digest: &[u8]) -> Result<EthereumSignatur
     let digest: &[u8; 32] = digest.try_into().map_err(|_| SigningError::InvalidDigest)?;
     let signing_key =
         SigningKey::from_slice(private_key).map_err(|_| SigningError::InvalidPrivateKey)?;
-    let (mut signature, mut recovery_id) = signing_key
-        .sign_prehash_recoverable(digest)
-        .map_err(|_| SigningError::InvalidDigest)?;
-    if let Some(normalized) = signature.normalize_s() {
+    // RFC 6979 deterministic nonce; k256 already applies low-S normalization.
+    let (mut signature, mut recovery_id) = signing_key.sign_prehash_recoverable(digest);
+    let normalized = signature.normalize_s();
+    if normalized != signature {
         signature = normalized;
         recovery_id =
             k256::ecdsa::RecoveryId::new(!recovery_id.is_y_odd(), recovery_id.is_x_reduced());
