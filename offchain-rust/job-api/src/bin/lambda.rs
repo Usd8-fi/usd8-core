@@ -732,6 +732,19 @@ fn precheck_error_response(error: OpenPrecheckError) -> Result<Response<Body>, E
     json_response(status, &serde_json::json!({ "error": code }))
 }
 
+fn open_advisory(
+    open_prechecker: &OpenPrechecker,
+    token: &str,
+    decision: &open_advisory_cache::Decision,
+) -> serde_json::Value {
+    serde_json::json!({
+        "schemaVersion": 1, "chainId": configured_chain_id(),
+        "registry": open_prechecker.registry.to_string(), "defiInsurance": open_prechecker.module.to_string(),
+        "insuredToken": token, "stale": !decision.fresh, "displayOnly": true,
+        "snapshot": decision.advisory,
+    })
+}
+
 fn advisory_rejection(decision: &open_advisory_cache::Decision) -> Option<(u16, &'static str)> {
     match (
         decision.fresh,
@@ -772,7 +785,9 @@ async fn handle(
     request: Request,
 ) -> Result<Response<Body>, Error> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(28);
-    if request.method().as_str() == "POST" && request.uri().path() == "/jobs/open" {
+    if request.method().as_str() == "POST"
+        && matches!(request.uri().path(), "/jobs/open" | "/jobs/open/check")
+    {
         // One invocation deadline includes cache, durable admission and submission.
         // Cancellation never releases a possibly launched canonical reservation.
         match open_advisory_cache::within_deadline(
@@ -797,6 +812,35 @@ async fn handle_inner(
 ) -> Result<Response<Body>, Error> {
     let method = request.method().as_str();
     let path = request.uri().path();
+    if method == "POST" && path == "/jobs/open/check" {
+        // Display-only price-drop check so wallets are not asked for approvals when
+        // no incident can open. Same cached precheck as /jobs/open; never launches
+        // a worker. The enclave stays authoritative.
+        if request.body().as_ref().len() > MAX_REQUEST_BYTES {
+            return precheck_error_response(OpenPrecheckError::InvalidRequest);
+        }
+        let (token, decision) = match open_prechecker
+            .check(request.body().as_ref(), deadline - Duration::from_secs(4))
+            .await
+        {
+            Ok(precheck) => precheck,
+            Err(error) => {
+                eprintln!("incident-open check failed: {error:?}");
+                return precheck_error_response(error);
+            }
+        };
+        let advisory = open_advisory(&open_prechecker, &token, &decision);
+        return match advisory_rejection(&decision) {
+            Some((status, code)) => json_response(
+                status,
+                &serde_json::json!({ "error": code, "advisory": advisory, "retryAfterSeconds": 60 }),
+            ),
+            None => json_response(
+                200,
+                &serde_json::json!({ "qualifying": true, "advisory": advisory }),
+            ),
+        };
+    }
     let outcome = if method == "POST" && matches!(path, "/jobs" | "/jobs/settlement" | "/jobs/open")
     {
         let key = request
@@ -817,12 +861,7 @@ async fn handle_inner(
                             return precheck_error_response(error);
                         }
                     };
-                    let advisory = serde_json::json!({
-                        "schemaVersion": 1, "chainId": configured_chain_id(),
-                        "registry": open_prechecker.registry.to_string(), "defiInsurance": open_prechecker.module.to_string(),
-                        "insuredToken": token, "stale": !decision.fresh, "displayOnly": true,
-                        "snapshot": decision.advisory,
-                    });
+                    let advisory = open_advisory(&open_prechecker, &token, &decision);
                     if let Some((status, code)) = advisory_rejection(&decision) {
                         return json_response(
                             status,

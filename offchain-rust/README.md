@@ -51,7 +51,13 @@ score schema** and is never an authoritative settlement input. See the
 
 ### Opening and settlement job service
 
-- `POST /jobs/open`: body `{"insuredToken":"0x..."}`.
+- `POST /jobs/open/check`: body `{"insuredToken":"0x..."}`. Runs the opening
+  precheck only and never launches a worker: `200 {"qualifying":true}`,
+  `422 PRICE_DROP_NOT_DETECTED`, `409 INCIDENT_ALREADY_ACTIVE`, or `503`. The
+  frontend calls it before asking for token approvals. Display-only; no
+  `Idempotency-Key`.
+- `POST /jobs/open`: body `{"insuredToken":"0x..."}`. Repeats the same precheck
+  before admission.
 - `POST /jobs/settlement`: body `{"incidentId":"7","registry":"0x..."}`.
 - Both require an `Idempotency-Key` header. Accepted submissions return HTTP
   `202` and a job ID; poll `GET /jobs/{jobId}` for completion, failure or expiry.
