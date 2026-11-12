@@ -297,14 +297,19 @@ contract FtUSDPriceOracleTest is Test {
         assertEq(n, (610_000e6 * uint256(99_979_000) + 400_000e6 * uint256(99_885_000)) / 1_000_000e6);
     }
 
-    function test_NonChainlinkCollateralFeedCountsZero() public {
-        FtMockFeed fake = new FtMockFeed(address(0xBAD), 8, 1e8);
-        router.setFeed(address(usdt), address(fake));
-        (,,, uint256 n,,) = oracle.inputs();
-        assertEq(n, 59_987_400);
-        router.setFeed(address(usdt), address(0));
-        (,,, n,,) = oracle.inputs();
-        assertEq(n, 59_987_400);
+    function test_SmallNonChainlinkCollateralCountsZero() public {
+        // 100k USDe (≈9.1% of held backing) behind a non-Chainlink feed, then behind none.
+        FtMockToken usde = new FtMockToken("USDe", 18);
+        usde.mint(address(mr), 100_000e18);
+        mr.addCollateral(address(usde), address(0));
+        router.setFeed(address(usde), address(new FtMockFeed(address(0xBAD), 8, 1e8)));
+        (,, bool nOk, uint256 n,,) = oracle.inputs();
+        assertTrue(nOk);
+        assertEq(n, 99_941_400); // USDe contributes nothing
+        router.setFeed(address(usde), address(0));
+        (,, nOk, n,,) = oracle.inputs();
+        assertTrue(nOk);
+        assertEq(n, 99_941_400);
     }
 
     function test_StaleCollateralFeedMakesNavUnavailable() public {
@@ -450,11 +455,34 @@ contract FtUSDPriceOracleTest is Test {
         assertGt(_answer(), 0.99e8);
     }
 
-    function test_PartlyUnverifiableCollateralStillCountsZeroForThatCoin() public {
-        router.setFeed(address(usdt), address(new FtMockFeed(address(0xAE11), 8, 99_885_000)));
-        (,, bool nOk, uint256 n,,) = oracle.inputs();
-        assertTrue(nOk);
-        assertEq(n, 59_987_400);
+    // NEW-1: a dominant unverifiable coin makes NAV unavailable even if another coin is verifiable.
+    function test_DominantUnverifiableCollateralMakesNavUnavailable() public {
+        router.setFeed(address(usdt), address(new FtMockFeed(address(0xAE11), 8, 99_885_000))); // 40%
+        assertFalse(_navOk());
+        (bool iOk, uint256 i,,, bool cOk, uint256 c) = oracle.inputs();
+        assertTrue(iOk && cOk);
+        assertEq(_answer(), i < c ? i : c);
+    }
+
+    function test_VerifiableDustCannotMaskUnverifiableBacking() public {
+        router.setFeed(address(usdc), address(new FtMockFeed(address(0xAE11), 8, 99_979_000)));
+        usdtWrap.setShares(address(mr), 1e6, 1e6);
+        usdtWrap.setCapital(1e6); // $1 verifiable
+        assertFalse(_navOk());
+        assertGt(_answer(), 0.99e8);
+    }
+
+    function test_UnverifiableShareBoundary() public {
+        // Held: USDC 600k + USDT 400k (priced ≈ $999,414) + X unverifiable at $1.
+        FtMockToken x = new FtMockToken("X", 6);
+        mr.addCollateral(address(x), address(0));
+        router.setFeed(address(x), address(new FtMockFeed(address(0xAE11), 8, 1e8)));
+        uint256 priced = (600_000e6 * uint256(99_979_000) + 400_000e6 * uint256(99_885_000)) / 1e8; // 6-dec USD
+        uint256 atLimit = priced / 9; // unverifiable / (priced + unverifiable) == 10% (rounded down)
+        x.mint(address(mr), atLimit);
+        assertTrue(_navOk());
+        x.mint(address(mr), 1);
+        assertFalse(_navOk());
     }
 
     // F-3: gas-burning issuer contracts only disable the input they sit in.
@@ -479,6 +507,68 @@ contract FtUSDPriceOracleTest is Test {
         (, int256 a,,,) = abi.decode(ret, (uint80, int256, uint256, uint256, uint80));
         (uint256 c,) = oracle.curvePrice();
         assertEq(uint256(a), c);
+    }
+
+    function test_ExactMinCallGasRevertsAndSmallMarginSucceeds() public view {
+        (bool ok, bytes memory ret) =
+            address(oracle).staticcall{gas: oracle.MIN_CALL_GAS()}(abi.encodeWithSignature("latestRoundData()"));
+        assertFalse(ok);
+        assertEq(bytes4(ret), FtUSDPriceOracle.InsufficientGas.selector);
+        (ok,) = address(oracle).staticcall{gas: oracle.MIN_CALL_GAS() + 5_000}(
+            abi.encodeWithSignature("latestRoundData()")
+        );
+        assertTrue(ok);
+    }
+
+    function test_GasBombsEverywhereFailClosedNotOutOfGas() public {
+        vm.etch(address(issuer), address(new FtGasBomb()).code);
+        vm.etch(address(usdcWrap), address(new FtGasBomb()).code);
+        vm.etch(address(usdtWrap), address(new FtGasBomb()).code);
+        vm.etch(address(curve), address(new FtGasBomb()).code);
+        (bool ok, bytes memory ret) = address(oracle).staticcall{gas: oracle.MIN_CALL_GAS() + 10_000}(
+            abi.encodeWithSignature("latestRoundData()")
+        );
+        assertFalse(ok);
+        assertEq(bytes4(ret), FtUSDPriceOracle.NoBackingAwarePrice.selector);
+    }
+
+    function test_MaxCollateralsColdNavWithinGasCap() public {
+        for (uint256 i; i < 30; ++i) {
+            FtMockToken tk = new FtMockToken("X", 6);
+            FtMockFeed f = new FtMockFeed(CL, 8, 1e8);
+            FtMockWrapper w = new FtMockWrapper();
+            w.setShares(address(mr), 1_000e6, 1_000e6);
+            w.setCapital(1_000e6);
+            router.setFeed(address(tk), address(f));
+            mr.addCollateral(address(tk), address(w));
+            vm.cool(address(tk));
+            vm.cool(address(f));
+            vm.cool(address(w));
+        }
+        vm.cool(address(mr));
+        vm.cool(address(router));
+        vm.cool(address(oracle));
+        uint256 g = gasleft();
+        oracle.navPrice();
+        assertLt(g - gasleft(), oracle.NAV_GAS_LIMIT() / 2);
+        assertTrue(_navOk());
+    }
+
+    function test_UnverifiableThenStaleMakesNavUnavailable() public {
+        router.setFeed(address(usdc), address(new FtMockFeed(address(0xAE11), 8, 99_979_000)));
+        usdtUsd.set(99_885_000, block.timestamp - AGE - 1);
+        assertFalse(_navOk());
+        assertGt(_answer(), 0.99e8);
+    }
+
+    function test_StaleIssuerPlusNavDownMetadataStaysFresh() public {
+        issuer.set(50_000_000, block.timestamp - 40 hours);
+        router.setFeed(address(usdc), address(new FtMockFeed(address(0xAE11), 8, 1e8)));
+        router.setFeed(address(usdt), address(new FtMockFeed(address(0xAE11), 8, 1e8)));
+        (, int256 a,, uint256 u,) = oracle.latestRoundData();
+        (uint256 c,) = oracle.curvePrice();
+        assertEq(uint256(a), c);
+        assertEq(u, block.timestamp);
     }
 
     function test_RevertsBelowMinCallGas() public {

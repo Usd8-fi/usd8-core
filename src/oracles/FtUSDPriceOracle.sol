@@ -92,7 +92,8 @@ interface IOwnedFeed {
 ///      cannot drag round metadata past the consumer's staleness limit.
 ///
 ///      Gas: each input runs in a gas-capped self-call, so a gas-burning issuer contract can
-///      only disable the input it sits in. The caller must supply at least `MIN_CALL_GAS`;
+///      only disable the input it sits in. The caller must supply at least `MIN_CALL_GAS`
+///      plus ~5k for dispatch (USD8 settlement uses the RPC default, far above this);
 ///      below that the oracle reverts rather than silently dropping an input that ran out
 ///      of gas (which could otherwise remove a lower price from the minimum).
 ///
@@ -101,9 +102,12 @@ interface IOwnedFeed {
 ///      "last good price", deviation clamp and stale fallback. The aggregator must be owned
 ///      by `CHAINLINK_FEED_OWNER` (Chainlink's proxy owner); any other feed counts that
 ///      collateral as zero (conservative). A stale or invalid Chainlink round makes the
-///      whole NAV input unavailable rather than zeroing a real asset. If collateral is held
-///      but no coin has a verifiable feed (e.g. Chainlink rotates its proxy owner), NAV is
-///      unavailable rather than zero, so the answer cannot collapse to dust.
+///      whole NAV input unavailable rather than zeroing a real asset. Collateral without a
+///      verifiable feed is measured at $1 to decide: if it exceeds
+///      `MAX_UNVERIFIABLE_BACKING_BPS` of held backing (e.g. Chainlink rotates its proxy
+///      owner, or the issuer moves major coins to its own adapters), NAV is unavailable
+///      rather than understated, so the answer cannot collapse to dust. Below that share the
+///      unverifiable coins count as zero (conservative).
 ///
 ///      Collateral is discovered live from MintAndRedeem, so newly added coins are counted
 ///      automatically. Assets of other FtUSDCore modules are not counted while their debt
@@ -119,6 +123,9 @@ contract FtUSDPriceOracle is IAggregatorV3 {
     uint8 public constant DECIMALS = 8;
     uint256 public constant ONE_USD = 1e8;
     uint256 public constant MAX_COLLATERALS = 32;
+    /// @notice NAV is unavailable when unverifiably priced collateral (valued at $1) exceeds
+    ///         this share of held backing; below it, that collateral counts as zero.
+    uint256 public constant MAX_UNVERIFIABLE_BACKING_BPS = 1_000;
     /// @notice USD8 settlement rejects rounds older than this (maxOracleStaleness, mainnet).
     uint256 public constant SETTLEMENT_MAX_STALENESS = 36 hours;
     uint256 public constant ISSUER_GAS_LIMIT = 500_000;
@@ -285,6 +292,7 @@ contract FtUSDPriceOracle is IAggregatorV3 {
 
         IFtOracleRouter router = IFtOracleRouter(MINT_AND_REDEEM.oracle());
         uint256 backingUsdWad;
+        uint256 unverifiableUsdWad;
         bool anyHeld;
         updatedAt = type(uint256).max;
 
@@ -294,19 +302,29 @@ contract FtUSDPriceOracle is IAggregatorV3 {
             if (amount == 0) continue;
             anyHeld = true;
 
+            uint256 unit = 10 ** IERC20Metadata(token).decimals();
             (address agg,,,,,) = router.priceFeed(token);
-            if (!_isChainlinkFeed(agg)) continue; // unverifiable price: count as zero
+            if (!_isChainlinkFeed(agg)) {
+                // Unverifiable price: excluded from NAV, but tracked at $1 for the share check.
+                unverifiableUsdWad += Math.mulDiv(amount, WAD, unit);
+                continue;
+            }
 
             (uint256 usd, uint256 feedUpdatedAt) = _chainlinkUsd(agg);
             if (block.timestamp - feedUpdatedAt > MAX_FEED_AGE) {
                 revert StaleCollateralFeed(agg, feedUpdatedAt);
             }
-            backingUsdWad += Math.mulDiv(amount, Math.min(usd, ONE_USD) * 1e10, 10 ** IERC20Metadata(token).decimals());
+            backingUsdWad += Math.mulDiv(amount, Math.min(usd, ONE_USD) * 1e10, unit);
             if (feedUpdatedAt < updatedAt) updatedAt = feedUpdatedAt;
         }
 
+        // Too much backing without a verifiable price: unknown, not zero.
+        if (unverifiableUsdWad * 10_000 > (backingUsdWad + unverifiableUsdWad) * MAX_UNVERIFIABLE_BACKING_BPS) {
+            revert NoVerifiableCollateralPrice();
+        }
+
         if (updatedAt == type(uint256).max) {
-            // Collateral held but none verifiably priced: unknown, not zero.
+            // Collateral held but none verifiably priced (incl. dust that rounds to zero).
             if (anyHeld) revert NoVerifiableCollateralPrice();
             // Nothing held at all: genuine zero backing; timestamp falls back to USDC/USD.
             (, updatedAt) = _usdcRoundMeta();
