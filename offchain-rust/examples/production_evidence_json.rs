@@ -10,29 +10,33 @@ use num_bigint::BigUint;
 use serde_json::{Value, json};
 use usd8_settlement::chain::{
     block_by_number, chain_id, decimals_at, defi_insurance_at, derive_bootstrap_config_at,
-    earned_score_of, incident_config_at, max_cover_pool_payout_bps_at, min_balances_over,
-    pool_state_at, pools_at, price_usd_1e18, ratio_at, spent_score_at,
+    earned_score_of, incident_config_at, max_cover_pool_payout_bps_at, median_price_usd_1e18,
+    min_balances_over, pool_state_at, pools_at, ratio_at, settlement_price_window_at,
+    spent_score_at,
 };
 use usd8_settlement::checkpoint::BulkScoreSource;
 use usd8_settlement::config::{LOG_RESULT_CAP, MAX_LOG_RANGE};
+use usd8_settlement::engine::is_circular_pool;
 use usd8_settlement::rpc::{HttpRpc, LogMetrics};
 use usd8_settlement::{Address, allocate, parse_json};
 
 const ENGINE_IDENTITY: &str = "usd8-settlement-production-chain";
-const TOPOLOGY_FUNCTIONS: [&str; 6] = [
+const TOPOLOGY_FUNCTIONS: [&str; 7] = [
     "derive_bootstrap_config_at",
     "incident_config_at",
     "pools_at",
+    "settlement_price_window_at",
     "pool_state_at",
-    "price_usd_1e18",
+    "median_price_usd_1e18",
     "ratio_at",
 ];
-const BENCHMARK_FUNCTIONS: [&str; 9] = [
+const BENCHMARK_FUNCTIONS: [&str; 10] = [
     "derive_bootstrap_config_at",
     "incident_config_at",
     "pools_at",
+    "settlement_price_window_at",
     "pool_state_at",
-    "price_usd_1e18",
+    "median_price_usd_1e18",
     "earned_score_of|BulkScoreSource::open+gross_score_of",
     "min_balances_over",
     "spent_score_at",
@@ -104,6 +108,7 @@ async fn topology(arguments: &[String]) -> Result<Value, Box<dyn std::error::Err
     .await?;
     let incident = incident_config_at(&rpc, &config, insured_token, pinned_block).await?;
     let topology = pools_at(&rpc, &config, pinned_block).await?;
+    let price_window = settlement_price_window_at(&rpc, registry, pinned_block).await?;
     let mut ordered_pools = Vec::with_capacity(topology.assets.len());
     let mut price_calls = Vec::with_capacity(topology.assets.len() + 1);
     for (index, (asset, pool)) in topology
@@ -117,7 +122,17 @@ async fn topology(arguments: &[String]) -> Result<Value, Box<dyn std::error::Err
         // Invoke the exact production pool path even before the planned oracle refresh.
         // A stale AggregatorV3 round is evidence about readiness, not a reason to lose
         // the Registry-derived topology/call-set proof.
-        let validation = match pool_state_at(&rpc, &config, asset, pool, pinned_block).await {
+        let validation = match pool_state_at(
+            &rpc,
+            &config,
+            asset,
+            pool,
+            pinned_block,
+            price_window,
+            insured_token,
+        )
+        .await
+        {
             Ok(state) => json!({
                 "ok": true,
                 "normalizedUsd1e18": state.asset_usd.to_string(),
@@ -130,13 +145,20 @@ async fn topology(arguments: &[String]) -> Result<Value, Box<dyn std::error::Err
                 "classification": "production-price-validation-failed-at-pinned-block",
             }),
         };
+        // A pool whose asset is the insured token is excluded from that token's
+        // incident: production zeroes it and never reads its feed.
+        let excluded = is_circular_pool(asset, insured_token);
         ordered_pools.push(json!({
             "index": index,
             "asset": asset.to_string(),
             "pool": pool.to_string(),
             "usdPriceFeed": feed.to_string(),
+            "excludedFromIncident": excluded,
             "productionPoolStateValidation": validation.clone(),
         }));
+        if excluded {
+            continue;
+        }
         price_calls.push(json!({
             "role": "pool-asset-usd",
             "address": feed.to_string(),
@@ -145,10 +167,11 @@ async fn topology(arguments: &[String]) -> Result<Value, Box<dyn std::error::Err
             "productionPriceValidation": validation,
         }));
     }
-    let insured_validation = match price_usd_1e18(
+    let insured_validation = match median_price_usd_1e18(
         &rpc,
         incident.underlying_price_oracle,
         pinned_block,
+        price_window,
         config.max_oracle_staleness,
     )
     .await
@@ -208,6 +231,12 @@ async fn topology(arguments: &[String]) -> Result<Value, Box<dyn std::error::Err
         "insuredToken": insured_token.to_string(),
         "configHash": config.hash()?,
         "orderedPools": ordered_pools,
+        // Each price is the median of one AggregatorV3 read per step across this
+        // window ending at the pinned block.
+        "priceWindow": {
+            "twapBlocks": price_window.twap_blocks,
+            "sampleStepBlocks": price_window.sample_step_blocks,
+        },
         "aggregatorV3PriceCalls": price_calls,
         "conversionCalls": conversion_calls,
         "checks": {
@@ -286,6 +315,7 @@ async fn planned_benchmark(arguments: &[String]) -> Result<Value, Box<dyn std::e
     }
 
     let topology = pools_at(rpc.as_ref(), &config, reference_block).await?;
+    let price_window = settlement_price_window_at(rpc.as_ref(), registry, reference_block).await?;
     if topology.assets.len() != input.pools.len() {
         return Err(invalid("planned pool count differs from live Registry topology").into());
     }
@@ -298,7 +328,16 @@ async fn planned_benchmark(arguments: &[String]) -> Result<Value, Box<dyn std::e
         .enumerate()
     {
         let feed = config.asset_feed(asset)?;
-        let state = pool_state_at(rpc.as_ref(), &config, asset, pool, reference_block).await?;
+        let state = pool_state_at(
+            rpc.as_ref(),
+            &config,
+            asset,
+            pool,
+            reference_block,
+            price_window,
+            insured_token,
+        )
+        .await?;
         let expected = &input.pools[index];
         if expected.balance != state.balance
             || expected.asset_usd != state.asset_usd
@@ -316,15 +355,18 @@ async fn planned_benchmark(arguments: &[String]) -> Result<Value, Box<dyn std::e
             "usdPriceFeed": feed.to_string(),
         }));
     }
-    let underlying_usd = price_usd_1e18(
+    let underlying_usd = median_price_usd_1e18(
         rpc.as_ref(),
         incident.underlying_price_oracle,
         reference_block,
+        price_window,
         config.max_oracle_staleness,
     )
     .await?;
     if input.underlying_usd != underlying_usd {
-        return Err(invalid("planned underlyingUsd differs from production price_usd_1e18").into());
+        return Err(
+            invalid("planned underlyingUsd differs from production median_price_usd_1e18").into(),
+        );
     }
     let max_payout = max_cover_pool_payout_bps_at(rpc.as_ref(), registry, reference_block).await?;
     if input.max_cover_pool_payout_bps != max_payout {
@@ -502,9 +544,9 @@ mod tests {
 
     #[test]
     fn topology_uses_production_chain_functions_and_separates_call_types() {
-        assert_eq!(TOPOLOGY_FUNCTIONS[3], "pool_state_at");
-        assert_eq!(TOPOLOGY_FUNCTIONS[4], "price_usd_1e18");
-        assert_eq!(TOPOLOGY_FUNCTIONS[5], "ratio_at");
+        assert_eq!(TOPOLOGY_FUNCTIONS[4], "pool_state_at");
+        assert_eq!(TOPOLOGY_FUNCTIONS[5], "median_price_usd_1e18");
+        assert_eq!(TOPOLOGY_FUNCTIONS[6], "ratio_at");
     }
 
     #[test]

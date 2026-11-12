@@ -2,6 +2,8 @@ use crate::abi::{
     IAggregatorV3, IDefiInsurance, IERC20, IERC1155, IMulticall3, IRegistry, ISingleAssetCoverPool,
 };
 use crate::config::BootstrapConfig;
+use crate::engine::is_circular_pool;
+use crate::incident_open::MAX_INCIDENT_OPEN_SAMPLES;
 use crate::rpc::{LogFilter, LogMetrics, Rpc, RpcError, RpcLog, get_logs_chunked};
 use crate::{Address, ClaimEvent, EventKind};
 use alloy_primitives::{Address as AlloyAddress, B256, Bytes, U256, address};
@@ -1261,25 +1263,139 @@ pub async fn price_usd_1e18<R: Rpc + ?Sized>(
     Ok(scaled)
 }
 
+/// Blocks sampled for one settlement USD price: a reading every
+/// `sample_step_blocks` across the `twap_blocks` ending at the pinned block.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PriceWindow {
+    pub twap_blocks: u64,
+    pub sample_step_blocks: u64,
+}
+
+/// Settlement USD prices use the Registry's incident-open TWAP window (24h
+/// sampled hourly by default).
+pub async fn settlement_price_window_at<R: Rpc + ?Sized>(
+    rpc: &R,
+    registry: Address,
+    block_number: u64,
+) -> Result<PriceWindow, ChainError> {
+    let config = contract_call(
+        rpc,
+        registry,
+        &IRegistry::incidentOpenPriceConfigCall {},
+        Some(block_number),
+    )
+    .await?;
+    Ok(PriceWindow {
+        twap_blocks: config.twapBlocks,
+        sample_step_blocks: config.sampleStepBlocks,
+    })
+}
+
+/// True when the chain itself gives no usable reading at a block: the oracle call
+/// reverted, or its round failed the `price_usd_1e18` checks. Both are fixed by
+/// chain state, so every run skips the same readings. Anything else (transport,
+/// node or decoding failures) is not evidence about the oracle and stays fatal.
+fn reading_unavailable(error: &ChainError) -> bool {
+    match error {
+        ChainError::InvalidOracle { .. } => true,
+        ChainError::Rpc(RpcError::JsonRpc { code, message }) => {
+            *code == 3 && message.starts_with("execution reverted")
+        }
+        _ => false,
+    }
+}
+
+/// Settlement USD price: the median of the oracle readings in `window` ending at
+/// `end_block`. One reading can be moved for a block; the median of the window
+/// cannot, and it favours neither claimants nor cover-pool LPs. Every reading must
+/// pass the `price_usd_1e18` checks at its own block. Unavailable readings (see
+/// `reading_unavailable`) are skipped, so a brief oracle outage cannot block a
+/// settlement, but at least two thirds of the window (16 of 24) must be usable.
+pub async fn median_price_usd_1e18<R: Rpc + ?Sized>(
+    rpc: &R,
+    oracle: Address,
+    end_block: u64,
+    window: PriceWindow,
+    max_staleness: u64,
+) -> Result<BigUint, ChainError> {
+    let PriceWindow {
+        twap_blocks,
+        sample_step_blocks,
+    } = window;
+    let samples = twap_blocks.checked_div(sample_step_blocks).unwrap_or(0);
+    if samples == 0
+        || samples > MAX_INCIDENT_OPEN_SAMPLES
+        || (samples - 1) * sample_step_blocks > end_block
+    {
+        return Err(ChainError::InvalidConfiguration(format!(
+            "invalid settlement price window: {twap_blocks} blocks, step {sample_step_blocks}, ending at block {end_block}"
+        )));
+    }
+    let mut prices = Vec::new();
+    for index in 0..samples {
+        let block = end_block - index * sample_step_blocks;
+        match price_usd_1e18(rpc, oracle, block, max_staleness).await {
+            Ok(price) => prices.push(price),
+            Err(error) if reading_unavailable(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let required = (2 * samples).div_ceil(3);
+    if (prices.len() as u64) < required {
+        return Err(ChainError::InvalidOracle {
+            oracle,
+            message: format!(
+                "only {} of {samples} settlement price readings are usable; {required} required",
+                prices.len()
+            ),
+        });
+    }
+    prices.sort();
+    let middle = prices.len() / 2;
+    if prices.len() % 2 == 1 {
+        Ok(prices.swap_remove(middle))
+    } else {
+        Ok((&prices[middle - 1] + &prices[middle]) / BigUint::from(2u8))
+    }
+}
+
 pub async fn pool_state_at<R: Rpc + ?Sized>(
     rpc: &R,
     config: &BootstrapConfig,
     asset: Address,
     pool: Address,
     block_number: u64,
+    price_window: PriceWindow,
+    insured_token: Address,
 ) -> Result<PoolState, ChainError> {
-    let mut states = pool_states_at(rpc, config, &[(asset, pool)], block_number).await?;
+    let mut states = pool_states_at(
+        rpc,
+        config,
+        &[(asset, pool)],
+        block_number,
+        price_window,
+        insured_token,
+    )
+    .await?;
     Ok(states.remove(0))
 }
 
 /// Pool accounting is local storage (SingleAssetCoverPool::totalAssets), and
 /// asset() is the inherited ERC4626 storage getter. External token metadata and
 /// configurable oracle feeds are deliberately NOT called through Multicall3.
+/// `asset_usd` is the median over `price_window` ending at `block_number`.
+///
+/// Circular cover: a pool whose asset is `insured_token` cannot pay out for that
+/// token's incident. It stays in the snapshot-aligned result (the contract
+/// requires length parity) with zero balance, price and decimals, and neither its
+/// USD feed nor its token metadata is read, so it cannot affect the settlement.
 pub async fn pool_states_at<R: Rpc + ?Sized>(
     rpc: &R,
     config: &BootstrapConfig,
     pools: &[(Address, Address)],
     block_number: u64,
+    price_window: PriceWindow,
+    insured_token: Address,
 ) -> Result<Vec<PoolState>, ChainError> {
     let reads = aggregate_reads(
         rpc,
@@ -1305,6 +1421,16 @@ pub async fn pool_states_at<R: Rpc + ?Sized>(
                 expected: asset,
             });
         }
+        if is_circular_pool(asset, insured_token) {
+            states.push(PoolState {
+                asset,
+                pool,
+                balance: BigUint::from(0u8),
+                asset_usd: BigUint::from(0u8),
+                asset_decimals: 0,
+            });
+            continue;
+        }
         let balance = u256_to_big(decode_read::<ISingleAssetCoverPool::totalAssetsCall>(
             &pair[1],
         )?);
@@ -1315,7 +1441,14 @@ pub async fn pool_states_at<R: Rpc + ?Sized>(
             asset,
             pool,
             balance,
-            asset_usd: price_usd_1e18(rpc, feed, block_number, config.max_oracle_staleness).await?,
+            asset_usd: median_price_usd_1e18(
+                rpc,
+                feed,
+                block_number,
+                price_window,
+                config.max_oracle_staleness,
+            )
+            .await?,
             asset_decimals: decimals_at(rpc, asset, block_number).await?,
         });
     }

@@ -33,23 +33,23 @@ fn valid_for(chain_id: u64) -> BootstrapConfig {
 
 #[test]
 fn derived_config_commitment_is_canonical_and_binds_the_job_chain() {
-    assert_eq!(CONFIG_VERSION, "5.1.0");
+    assert_eq!(CONFIG_VERSION, "5.2.0");
     assert_eq!(MAX_LOG_RANGE, 1_000);
     assert_eq!(LOG_RESULT_CAP, 1_000);
     for (chain_id, expected_hash) in [
         (
             1_u64,
-            "0xc0ad8452c9a1441a3711e3a77ab9c6da4ed1078523ab49512044415b412cc6c6",
+            "0xae685498ce107308813042c8b6ce7046063efebc783dc6fe5229365d80650a8d",
         ),
         (
             11_155_111,
-            "0x1640062a642106261e8bcef3640928f80c1733ad8ffbefde01cec369cc1ea71f",
+            "0xa8550b9d843bbe422bf70643d1b502f782352e34dd97e7009fbdfcc4ce10e46a",
         ),
     ] {
         let config = valid_for(chain_id);
         assert_eq!(config.chain_id, chain_id);
         let expected_json = format!(
-            r#"{{"version":"5.1.0","chainId":"{chain_id}","registry":"0x0000000000000000000000000000000000001000","defiInsurance":"0x0000000000000000000000000000000000002000","boosterId":"1","boosterBoostBps":"100","assetUsdFeed":[["0x0000000000000000000000000000000000003000","0x0000000000000000000000000000000000004000"],["0x0000000000000000000000000000000000005000","0x0000000000000000000000000000000000006000"]],"maxOracleStaleness":"129600","maxLogRange":"1000","logResultCap":"1000"}}"#
+            r#"{{"version":"5.2.0","chainId":"{chain_id}","registry":"0x0000000000000000000000000000000000001000","defiInsurance":"0x0000000000000000000000000000000000002000","boosterId":"1","boosterBoostBps":"100","assetUsdFeed":[["0x0000000000000000000000000000000000003000","0x0000000000000000000000000000000000004000"],["0x0000000000000000000000000000000000005000","0x0000000000000000000000000000000000006000"]],"maxOracleStaleness":"129600","maxLogRange":"1000","logResultCap":"1000"}}"#
         );
         assert_eq!(config.commitment_json().unwrap(), expected_json);
         assert_eq!(config.hash().unwrap(), expected_hash);

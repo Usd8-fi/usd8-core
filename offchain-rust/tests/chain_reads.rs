@@ -14,8 +14,8 @@ use usd8_settlement::abi::{
     IAggregatorV3, IDefiInsurance, IERC20, IRegistry, ISingleAssetCoverPool,
 };
 use usd8_settlement::chain::{
-    ChainError, derive_bootstrap_config_at, incident_at, incident_config_at, pool_state_at,
-    pools_at, price_usd_1e18, ratio_at, twap_ratio_before,
+    ChainError, PriceWindow, derive_bootstrap_config_at, incident_at, incident_config_at,
+    median_price_usd_1e18, pool_state_at, pools_at, price_usd_1e18, ratio_at, twap_ratio_before,
 };
 use usd8_settlement::config::BootstrapConfig;
 use usd8_settlement::rpc::{Rpc, RpcError, RpcMetrics};
@@ -678,14 +678,61 @@ async fn historical_abi_reads_reconstruct_incident_config_and_pool_state() {
     let topology = pools_at(&rpc, &cfg, 90).await.unwrap();
     assert_eq!(topology.assets.len(), 1);
     rpc.calls.lock().unwrap().clear();
-    let pool = pool_state_at(&rpc, &cfg, topology.assets[0], topology.pool_addrs[0], 100)
-        .await
-        .unwrap();
+    let price_window = PriceWindow {
+        twap_blocks: 4,
+        sample_step_blocks: 2,
+    };
+    let pool = pool_state_at(
+        &rpc,
+        &cfg,
+        topology.assets[0],
+        topology.pool_addrs[0],
+        100,
+        price_window,
+        Address::from_str(INSURED).unwrap(),
+    )
+    .await
+    .unwrap();
     println!("pool eth_call count: {}", rpc.calls.lock().unwrap().len());
-    assert_eq!(rpc.calls.lock().unwrap().len(), 4);
+    // One storage aggregate, two price samples (round + decimals each), asset decimals.
+    assert_eq!(rpc.calls.lock().unwrap().len(), 6);
+    assert_eq!(
+        rpc.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|params| params[0]["to"] == FEED)
+            .map(|params| params[1].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>(),
+        ["0x64", "0x64", "0x62", "0x62"]
+    );
     assert_eq!(pool.balance.to_string(), "1000000000");
     assert_eq!(pool.asset_decimals, 6);
     assert_eq!(pool.asset_usd.to_string(), "1000000000000000000");
+
+    // The same pool in an incident on its own asset is excluded: it comes back
+    // zeroed from the one storage aggregate, with no feed or token metadata read.
+    rpc.calls.lock().unwrap().clear();
+    let excluded = pool_state_at(
+        &rpc,
+        &cfg,
+        topology.assets[0],
+        topology.pool_addrs[0],
+        100,
+        price_window,
+        topology.assets[0],
+    )
+    .await
+    .unwrap();
+    assert_eq!(rpc.calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        (
+            excluded.balance.to_string(),
+            excluded.asset_usd.to_string(),
+            excluded.asset_decimals
+        ),
+        ("0".to_owned(), "0".to_owned(), 0)
+    );
 }
 
 #[tokio::test]
@@ -735,4 +782,212 @@ async fn oracle_and_conversion_reads_fail_closed_on_invalid_values() {
         .to_string(),
         "1000000000000000000"
     );
+}
+
+/// AggregatorV3 feed whose answer depends on the pinned block. A block with no
+/// answer is a node error, so a test also proves which blocks were sampled; a
+/// `REVERTS` answer is the oracle reverting at that block.
+struct BlockFeed(HashMap<u64, i64>);
+
+const REVERTS: i64 = i64::MIN;
+
+#[async_trait]
+impl Rpc for BlockFeed {
+    async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let number = |tag: &Value| {
+            u64::from_str_radix(tag.as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
+        };
+        match method {
+            "eth_getBlockByNumber" => Ok(json!({
+                "number": params[0],
+                "timestamp": format!("0x{:x}", number(&params[0]) * 12),
+                "hash": format!("0x{}", "11".repeat(32)),
+            })),
+            "eth_call" => {
+                let selector = &params[0]["data"].as_str().unwrap()[2..10];
+                if selector == hex::encode(IAggregatorV3::decimalsCall::SELECTOR) {
+                    return Ok(encoded::<IAggregatorV3::decimalsCall>(&8));
+                }
+                let block = number(&params[1]);
+                let answer = self.0.get(&block).ok_or_else(|| RpcError::JsonRpc {
+                    code: -32000,
+                    message: format!("unexpected price sample at block {block}"),
+                })?;
+                if *answer == REVERTS {
+                    return Err(RpcError::JsonRpc {
+                        code: 3,
+                        message: "execution reverted".to_owned(),
+                    });
+                }
+                Ok(encoded::<IAggregatorV3::latestRoundDataCall>(
+                    &IAggregatorV3::latestRoundDataReturn {
+                        roundId: U80::from(7),
+                        answer: I256::try_from(*answer).unwrap(),
+                        startedAt: U256::from(block * 12),
+                        updatedAt: U256::from(block * 12),
+                        answeredInRound: U80::from(7),
+                    },
+                ))
+            }
+            _ => panic!("unexpected RPC method {method}"),
+        }
+    }
+
+    fn metrics(&self) -> RpcMetrics {
+        RpcMetrics::default()
+    }
+}
+
+async fn median_at_1000(
+    answers: &[(u64, i64)],
+    twap_blocks: u64,
+    sample_step_blocks: u64,
+) -> Result<String, ChainError> {
+    median_price_usd_1e18(
+        &BlockFeed(answers.iter().copied().collect()),
+        Address::from_str(FEED).unwrap(),
+        1_000,
+        PriceWindow {
+            twap_blocks,
+            sample_step_blocks,
+        },
+        3_600,
+    )
+    .await
+    .map(|price| price.to_string())
+}
+
+#[tokio::test]
+async fn settlement_price_is_the_median_of_the_window_ending_at_the_pinned_block() {
+    // One reading per step, newest at the pinned block; block 700 is outside the window.
+    // A one-block spike or dip at the deadline does not move the price either way.
+    for deadline_reading in [100_000_000_000, 1, 100_000_000] {
+        assert_eq!(
+            median_at_1000(
+                &[
+                    (1_000, deadline_reading),
+                    (900, 100_000_000),
+                    (800, 100_000_000)
+                ],
+                300,
+                100,
+            )
+            .await
+            .unwrap(),
+            "1000000000000000000"
+        );
+    }
+    // A move that holds for most of the window is the price.
+    assert_eq!(
+        median_at_1000(
+            &[(1_000, 90_000_000), (900, 90_000_000), (800, 100_000_000)],
+            300,
+            100,
+        )
+        .await
+        .unwrap(),
+        "900000000000000000"
+    );
+    // An even sample count takes the mean of the two middle readings.
+    assert_eq!(
+        median_at_1000(
+            &[
+                (1_000, 400_000_000),
+                (900, 100_000_000),
+                (800, 300_000_000),
+                (700, 200_000_000)
+            ],
+            400,
+            100,
+        )
+        .await
+        .unwrap(),
+        "2500000000000000000"
+    );
+}
+
+/// 24 readings at 1.00 ending at block 1000 (step 10), with the newest `bad.len()`
+/// replaced by `bad` answers.
+async fn median_of_24_with(bad: &[i64]) -> Result<String, ChainError> {
+    let answers = (0..24u64)
+        .map(|index| {
+            let answer = bad.get(index as usize).copied().unwrap_or(100_000_000);
+            (1_000 - index * 10, answer)
+        })
+        .collect::<Vec<_>>();
+    median_at_1000(&answers, 240, 10).await
+}
+
+#[tokio::test]
+async fn unavailable_readings_are_skipped_while_two_thirds_of_the_window_is_usable() {
+    // Eight of 24 readings unavailable, by revert or by a round that fails the
+    // oracle checks: the price is the median of the other sixteen.
+    assert_eq!(
+        median_of_24_with(&[REVERTS, 0, REVERTS, -1, REVERTS, 0, REVERTS, 0])
+            .await
+            .unwrap(),
+        "1000000000000000000"
+    );
+    // Skipping cannot be used to pick a price: the survivors still need a majority.
+    assert_eq!(
+        median_of_24_with(&[
+            REVERTS,
+            REVERTS,
+            REVERTS,
+            REVERTS,
+            REVERTS,
+            REVERTS,
+            REVERTS,
+            REVERTS,
+            900_000_000,
+            900_000_000,
+            900_000_000,
+            900_000_000,
+            900_000_000,
+            900_000_000,
+            900_000_000
+        ])
+        .await
+        .unwrap(),
+        "1000000000000000000"
+    );
+    // Nine unavailable leaves fifteen, below the sixteen required.
+    assert!(matches!(
+        median_of_24_with(&[REVERTS, 0, REVERTS, 0, REVERTS, 0, REVERTS, 0, REVERTS]).await,
+        Err(ChainError::InvalidOracle { message, .. })
+            if message == "only 15 of 24 settlement price readings are usable; 16 required"
+    ));
+    // Small windows round the requirement up: two of three, both of two.
+    assert_eq!(
+        median_at_1000(
+            &[(1_000, 100_000_000), (900, 0), (800, 300_000_000)],
+            300,
+            100
+        )
+        .await
+        .unwrap(),
+        "2000000000000000000"
+    );
+    assert!(matches!(
+        median_at_1000(&[(1_000, 100_000_000), (900, REVERTS)], 200, 100).await,
+        Err(ChainError::InvalidOracle { .. })
+    ));
+}
+
+#[tokio::test]
+async fn settlement_price_fails_closed_on_a_node_failure_or_bad_window() {
+    // A sample the node cannot serve is not evidence about the oracle: it aborts
+    // instead of shrinking the window, even when enough other readings exist.
+    assert!(matches!(
+        median_at_1000(&[(1_000, 100_000_000), (800, 100_000_000)], 300, 100).await,
+        Err(ChainError::Rpc(_))
+    ));
+    // No samples, a window reaching before genesis, or more samples than the TEE allows.
+    for (twap_blocks, sample_step_blocks) in [(300, 0), (0, 100), (99, 100), (1_200, 100), (257, 1)]
+    {
+        assert!(matches!(
+            median_at_1000(&[(1_000, 100_000_000)], twap_blocks, sample_step_blocks).await,
+            Err(ChainError::InvalidConfiguration(_))
+        ));
+    }
 }

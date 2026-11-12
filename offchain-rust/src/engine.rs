@@ -2,9 +2,9 @@ use crate::chain::{
     BlockAnchor, ChainError, Incident, SettlementAnchors, assert_anchors_unchanged,
     assert_contract_code_at, chain_id, decimals_at, defi_insurance_at, derive_bootstrap_config_at,
     earned_score_of, finalized_settlement_anchors, incident_at, incident_claim_deadline_at,
-    incident_config_at, incident_tee_pcr_hash_at, min_balances_over, min_erc1155_balance_over,
-    pool_policy_at, pool_states_at, price_usd_1e18, read_input_events, spent_scores_at,
-    twap_ratio_before,
+    incident_config_at, incident_tee_pcr_hash_at, median_price_usd_1e18, min_balances_over,
+    min_erc1155_balance_over, pool_policy_at, pool_states_at, read_input_events,
+    settlement_price_window_at, spent_scores_at, twap_ratio_before,
 };
 use crate::checkpoint::{BulkScoreSource, CheckpointError, CheckpointScoreSource};
 use crate::config::{BootstrapConfig, ConfigError, LOG_RESULT_CAP, MAX_LOG_RANGE};
@@ -588,7 +588,6 @@ pub async fn build_settlement<R: Rpc + ?Sized>(
         .zip(topology.pool_addrs.iter().copied())
         .enumerate()
     {
-        let feed = config.asset_feed(asset)?;
         assert_code(
             rpc.as_ref(),
             pool,
@@ -596,6 +595,11 @@ pub async fn build_settlement<R: Rpc + ?Sized>(
             provisional.open_block,
         )
         .await?;
+        // An excluded pool's asset and feed are never read (see `pool_states_at`).
+        if is_circular_pool(asset, provisional.insured_token) {
+            continue;
+        }
+        let feed = config.asset_feed(asset)?;
         assert_code(
             rpc.as_ref(),
             asset,
@@ -617,20 +621,22 @@ pub async fn build_settlement<R: Rpc + ?Sized>(
         .copied()
         .zip(topology.pool_addrs.iter().copied())
         .collect::<Vec<_>>();
-    for state in
-        pool_states_at(rpc.as_ref(), config, &pool_pairs, anchors.window_end.number).await?
+    // Every USD price in a settlement is the median over this window ending at
+    // the claim deadline, never a single reading (see `median_price_usd_1e18`).
+    let price_window =
+        settlement_price_window_at(rpc.as_ref(), config.registry, provisional.open_block).await?;
+    for state in pool_states_at(
+        rpc.as_ref(),
+        config,
+        &pool_pairs,
+        anchors.window_end.number,
+        price_window,
+        provisional.insured_token,
+    )
+    .await?
     {
-        // Circular cover: a pool whose asset is the insured token cannot pay
-        // out for that token's incident. Keep the pool in the snapshot-aligned
-        // array (the contract requires length parity) but contribute zero
-        // balance so it is excluded from the budget and every payout row.
-        let balance = if is_circular_pool(state.asset, provisional.insured_token) {
-            BigUint::zero()
-        } else {
-            state.balance
-        };
         pools.push(PoolInput {
-            balance,
+            balance: state.balance,
             asset_usd: state.asset_usd,
             asset_decimals: u32::from(state.asset_decimals),
         });
@@ -644,10 +650,11 @@ pub async fn build_settlement<R: Rpc + ?Sized>(
     }
     let twap_ratio =
         twap_ratio_before(rpc.as_ref(), &incident_config, provisional.reference_block).await?;
-    let underlying_usd = price_usd_1e18(
+    let underlying_usd = median_price_usd_1e18(
         rpc.as_ref(),
         incident_config.underlying_price_oracle,
         anchors.window_end.number,
+        price_window,
         config.max_oracle_staleness,
     )
     .await?;

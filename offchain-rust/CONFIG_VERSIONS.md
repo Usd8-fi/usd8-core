@@ -10,6 +10,7 @@ golden outputs to the current version and fails on an unversioned rule change.
 | --- | --- | --- |
 | 5.0.0 | Baseline beta settlement rules. | `1c6377a` and earlier |
 | 5.1.0 | Cover pools whose asset is the insured token are excluded from the incident budget (zero balance; kept in the pool arrays for snapshot parity; verifier rejects nonzero payouts from them; artifact lists `excludedPools`). | multi-network release (this version) |
+| 5.2.0 | Every settlement USD price (the insured token's underlying and each cover-pool asset) is the median of oracle readings taken every `sampleStepBlocks` over the `twapBlocks` ending at the claim-deadline block, instead of one reading at that block. The window is the Registry's `incidentOpenPriceConfig` at the incident's open block (24h sampled hourly by default). Every reading must pass the existing oracle checks at its own block; a reading whose oracle call reverts or fails those checks is skipped, and the price is the median of the rest provided at least two thirds of the window (16 of 24) is usable, otherwise settlement fails. RPC, node and decoding failures are never skipped. A cover pool excluded from the incident (5.1.0) is no longer priced: its USD feed and token metadata are not read. | unreleased |
 
 ## Known mislabelled release
 

@@ -219,6 +219,9 @@ struct EngineRpc {
     responses: Arc<HashMap<(String, String), Value>>,
     balances: Arc<HashMap<(String, u64), U256>>,
     logs: Arc<Vec<Value>>,
+    /// latestRoundData overrides keyed by (oracle, pinned block); `Value::Null`
+    /// makes the oracle revert at that block.
+    oracle_rounds: Arc<HashMap<(String, u64), Value>>,
     calls: Arc<Mutex<Vec<String>>>,
     fail_latest_incident: bool,
     window_incident: Value,
@@ -296,6 +299,27 @@ impl Rpc for EngineRpc {
                         "0x{}",
                         hex::encode(IERC20::balanceOfCall::abi_encode_returns(&balance))
                     )));
+                }
+                if selector
+                    == format!(
+                        "0x{}",
+                        hex::encode(IAggregatorV3::latestRoundDataCall::SELECTOR)
+                    )
+                {
+                    let block = u64::from_str_radix(
+                        params[1].as_str().unwrap().trim_start_matches("0x"),
+                        16,
+                    )
+                    .unwrap();
+                    if let Some(round) = self.oracle_rounds.get(&(to.clone(), block)) {
+                        if round.is_null() {
+                            return Err(RpcError::JsonRpc {
+                                code: 3,
+                                message: "execution reverted".to_owned(),
+                            });
+                        }
+                        return Ok(round.clone());
+                    }
                 }
                 self.responses
                     .get(&(to, selector))
@@ -443,6 +467,16 @@ fn fixture_with_boosters(root: [u8; 32], booster_amount: u64) -> (EngineRpc, Boo
             boostBps: 100,
         }),
     );
+    // Settlement USD prices sample blocks 95 (claim deadline), 93 and 91.
+    insert(
+        REGISTRY,
+        IRegistry::incidentOpenPriceConfigCall::SELECTOR,
+        encoded::<IRegistry::incidentOpenPriceConfigCall>(&IRegistry::IncidentOpenPriceConfig {
+            twapBlocks: 6,
+            sampleStepBlocks: 2,
+            minimumDropBps: 2_000,
+        }),
+    );
     insert(
         REGISTRY,
         IRegistry::getScoredTokensCall::SELECTOR,
@@ -564,6 +598,7 @@ fn fixture_with_boosters(root: [u8; 32], booster_amount: u64) -> (EngineRpc, Boo
             responses: Arc::new(responses),
             balances: Arc::new(balances),
             logs: Arc::new(logs),
+            oracle_rounds: Arc::new(HashMap::new()),
             calls: Arc::new(Mutex::new(Vec::new())),
             fail_latest_incident: false,
             window_incident,
@@ -708,7 +743,7 @@ async fn engine_batches_spent_scores_for_all_claimants() {
         .filter(|method| *method == "eth_call")
         .count();
     println!("two-claimant engine eth_call count: {count}");
-    assert_eq!(count, 26); // pool topology and payout policy share one aggregate
+    assert_eq!(count, 35); // pool topology and payout policy share one aggregate
 }
 
 #[tokio::test]
@@ -780,7 +815,7 @@ async fn engine_batches_two_pool_storage_reads_in_one_request() {
         .filter(|method| *method == "eth_call")
         .count();
     println!("two-pool engine eth_call count: {count}");
-    assert_eq!(count, 25); // pool topology/policy and multi-pool storage are grouped
+    assert_eq!(count, 38); // pool topology/policy and multi-pool storage are grouped
 }
 
 /// Adds a second cover pool whose asset is `asset` (with `total_assets` in it) to the fixture.
@@ -1094,6 +1129,176 @@ async fn full_engine_builds_and_atomically_verifies_one_claim_artifact() {
     fs::remove_file(path).unwrap();
 }
 
+/// Fixture with `oracle` answering `answer` (8 decimals) at each of `blocks`.
+fn fixture_with_oracle_answers(oracle: &str, blocks: &[u64], answer: i64) -> EngineRpc {
+    let (mut rpc, _) = fixture();
+    for block in blocks {
+        Arc::make_mut(&mut rpc.oracle_rounds).insert(
+            (oracle.to_ascii_lowercase(), *block),
+            encoded::<IAggregatorV3::latestRoundDataCall>(&IAggregatorV3::latestRoundDataReturn {
+                roundId: U80::from(7),
+                answer: I256::try_from(answer).unwrap(),
+                startedAt: U256::from(900),
+                updatedAt: U256::from(900),
+                answeredInRound: U80::from(7),
+            }),
+        );
+    }
+    rpc
+}
+
+#[tokio::test]
+async fn settlement_prices_are_window_medians_not_the_claim_deadline_reading() {
+    let (rpc, config) = fixture();
+    let baseline = build_settlement(Arc::new(rpc), &config, 7u8.into(), ScoreMode::Raw)
+        .await
+        .unwrap();
+    assert_eq!(baseline.underlying_usd, BigUint::from(10u8).pow(18));
+
+    // A reading that only exists at the claim-deadline block (95) moves nothing,
+    // whether it is a spike or a dip, on the underlying oracle or a pool-asset feed.
+    for (oracle, answer) in [
+        (ORACLE, 1_000_000_000),
+        (ORACLE, 1),
+        (FEED, 1_000_000_000),
+        (FEED, 1),
+    ] {
+        let rpc = fixture_with_oracle_answers(oracle, &[95], answer);
+        let run = build_settlement(Arc::new(rpc), &config, 7u8.into(), ScoreMode::Raw)
+            .await
+            .unwrap();
+        assert_eq!(run.underlying_usd, baseline.underlying_usd);
+        assert_eq!(run.output.root, baseline.output.root);
+        assert_eq!(run.output.pool_payouts, baseline.output.pool_payouts);
+    }
+
+    // A price that holds for most of the window (blocks 93 and 95) is the price.
+    let rpc = fixture_with_oracle_answers(ORACLE, &[93, 95], 200_000_000);
+    let run = build_settlement(Arc::new(rpc), &config, 7u8.into(), ScoreMode::Raw)
+        .await
+        .unwrap();
+    assert_eq!(
+        run.underlying_usd,
+        BigUint::from(2u8) * BigUint::from(10u8).pow(18)
+    );
+    assert_eq!(run.output.rows[0].amounts, vec![BigUint::from(160u8)]);
+    assert_eq!(run.output.pool_payouts, vec![BigUint::from(200u8)]);
+
+    let rpc = fixture_with_oracle_answers(FEED, &[93, 95], 200_000_000);
+    let run = build_settlement(Arc::new(rpc), &config, 7u8.into(), ScoreMode::Raw)
+        .await
+        .unwrap();
+    assert_eq!(run.underlying_usd, baseline.underlying_usd);
+    assert_eq!(run.output.rows[0].amounts, vec![BigUint::from(40u8)]);
+    assert_eq!(run.output.pool_payouts, vec![BigUint::from(50u8)]);
+}
+
+#[tokio::test]
+async fn unavailable_price_readings_are_skipped_up_to_a_third_of_the_window() {
+    let (rpc, config) = fixture();
+    let baseline = build_settlement(Arc::new(rpc), &config, 7u8.into(), ScoreMode::Raw)
+        .await
+        .unwrap();
+    for oracle in [ORACLE, FEED] {
+        // One of the three readings is unavailable, by a failed round or a revert:
+        // the settlement is the median of the other two.
+        let invalid_round = fixture_with_oracle_answers(oracle, &[91], 0);
+        let (mut reverted, _) = fixture();
+        Arc::make_mut(&mut reverted.oracle_rounds)
+            .insert((oracle.to_ascii_lowercase(), 93), Value::Null);
+        for rpc in [invalid_round, reverted] {
+            let run = build_settlement(Arc::new(rpc), &config, 7u8.into(), ScoreMode::Raw)
+                .await
+                .unwrap();
+            assert_eq!(run.underlying_usd, baseline.underlying_usd);
+            assert_eq!(run.output.root, baseline.output.root);
+            assert_eq!(run.output.pool_payouts, baseline.output.pool_payouts);
+        }
+
+        // Two of three unavailable is below the two-thirds requirement.
+        let rpc = fixture_with_oracle_answers(oracle, &[91, 93], 0);
+        let error = build_settlement(Arc::new(rpc), &config, 7u8.into(), ScoreMode::Raw)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("only 1 of 3 settlement price readings are usable; 2 required"),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn excluded_pool_feed_and_token_metadata_are_never_read() {
+    let (mut rpc, config) = fixture();
+    let circular_config = add_second_pool(
+        &mut rpc,
+        INSURED,
+        "0x0000000000000000000000000000000000006003",
+        10_000,
+    );
+    let with_shared_feed =
+        build_settlement(Arc::new(rpc), &circular_config, 7u8.into(), ScoreMode::Raw)
+            .await
+            .unwrap();
+
+    // Same incident, but the excluded pool's feed has no canned answer at all, so
+    // any read of it would abort the settlement.
+    let (mut rpc, _) = fixture();
+    add_second_pool(
+        &mut rpc,
+        INSURED,
+        "0x0000000000000000000000000000000000006003",
+        10_000,
+    );
+    let dead_feed = "0x0000000000000000000000000000000000008002";
+    let dead_feed_config = BootstrapConfig::derived(
+        1,
+        ka(REGISTRY),
+        ka(DEFI),
+        BOOSTER_ID,
+        100,
+        [(ka(ASSET), ka(FEED)), (ka(INSURED), ka(dead_feed))]
+            .into_iter()
+            .collect(),
+        129_600,
+    )
+    .unwrap();
+    let run = build_settlement(Arc::new(rpc), &dead_feed_config, 7u8.into(), ScoreMode::Raw)
+        .await
+        .unwrap();
+    verify_run(&run, &dead_feed_config).unwrap();
+    assert_eq!(run.output.root, with_shared_feed.output.root);
+    assert_eq!(
+        run.output.pool_payouts,
+        with_shared_feed.output.pool_payouts
+    );
+    assert_eq!(run.excluded_pools().len(), 1);
+
+    // An excluded pool leaves the price reads identical to a single-pool settlement.
+    let (rpc, _) = fixture();
+    let calls = rpc.calls.clone();
+    build_settlement(Arc::new(rpc), &config, 7u8.into(), ScoreMode::Raw)
+        .await
+        .unwrap();
+    let single_pool_calls = calls.lock().unwrap().len();
+    let (mut rpc, _) = fixture();
+    add_second_pool(
+        &mut rpc,
+        INSURED,
+        "0x0000000000000000000000000000000000006003",
+        10_000,
+    );
+    let calls = rpc.calls.clone();
+    build_settlement(Arc::new(rpc), &dead_feed_config, 7u8.into(), ScoreMode::Raw)
+        .await
+        .unwrap();
+    // One extra eth_getCode: the excluded pool's own code at the open block.
+    assert_eq!(calls.lock().unwrap().len(), single_pool_calls + 1);
+}
+
 #[tokio::test]
 async fn raw_score_stops_at_the_insured_holding_window_start() {
     let (rpc, config) = fixture();
@@ -1341,7 +1546,7 @@ async fn settlement_rules_are_pinned_to_the_config_version() {
     use sha3::{Digest, Keccak256};
     assert_eq!(
         usd8_settlement::config::CONFIG_VERSION,
-        "5.1.0",
+        "5.2.0",
         "re-pin the golden outputs below for the new rule set"
     );
     // Everything a rule change can move: payouts, rows, root and the config commitment.
@@ -1379,8 +1584,8 @@ async fn settlement_rules_are_pinned_to_the_config_version() {
             fingerprint(&circular.artifact(&circular_config, false)),
         ],
         [
-            "0x8d06589323849010ebf520c3afa013de13f9570ae95948a2c0a4133c77e5959e",
-            "0x3274cd41b7101a837b7035869a512e4db7bc1e18978ff65bb1b11d15534a8e1c",
+            "0x6fc26eb5c8ddc1e0c08fe142dbef050b039fa6a09fa73dfa648f2ce5b7560b3d",
+            "0xf37a4633d06e9fa9881656c5441e05371c873e95ff9e3be184b937cd4f3d6459",
         ],
         "settlement output changed; bump CONFIG_VERSION and re-pin"
     );

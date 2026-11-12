@@ -10,7 +10,11 @@ use thiserror::Error;
 ///
 /// 5.1.0: cover pools whose asset is the insured token are excluded from the
 /// incident budget (zero balance, kept in the arrays for snapshot parity).
-pub const CONFIG_VERSION: &str = "5.1.0";
+/// 5.2.0: every settlement USD price is the median of oracle readings over the
+/// Registry's incident-open TWAP window ending at the claim deadline, not one
+/// reading at the claim-deadline block. Unavailable readings are skipped if two
+/// thirds of the window is usable; excluded pools are no longer priced.
+pub const CONFIG_VERSION: &str = "5.2.0";
 pub const MAX_LOG_RANGE: u64 = 1_000;
 pub const LOG_RESULT_CAP: usize = 1_000;
 pub const MAX_LOG_RESULT_CAP: u64 = LOG_RESULT_CAP as u64;

@@ -11,7 +11,7 @@ use num_bigint::BigUint;
 use serde::Serialize;
 use thiserror::Error;
 
-const MAX_INCIDENT_OPEN_SAMPLES: u64 = 256;
+pub(crate) const MAX_INCIDENT_OPEN_SAMPLES: u64 = 256;
 const MAX_INCIDENT_OPEN_DISCOVERY_POINTS: u64 = 256;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
