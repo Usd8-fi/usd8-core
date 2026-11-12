@@ -131,9 +131,19 @@ contract FtMockCurve {
     uint256 public ema;
     bool public reverts;
 
+    uint256[2] public bal = [uint256(214_000e6), uint256(94_000e6)];
+
     constructor(address c0, address c1, uint256 ema_) {
         coinList = [c0, c1];
         ema = ema_;
+    }
+
+    function balances(uint256 i) external view returns (uint256) {
+        return bal[i];
+    }
+
+    function setBalances(uint256 b0, uint256 b1) external {
+        bal = [b0, b1];
     }
 
     function coins(uint256 i) external view returns (address) {
@@ -263,10 +273,22 @@ contract FtUSDPriceOracleTest is Test {
         assertEq(_answer(), 1e8);
     }
 
-    function test_CollateralPriceCappedAtOneDollarInNav() public {
+    function test_CollateralPriceNotCappedPerCoin() public {
         usdtUsd.set(150_000_000, block.timestamp);
         (,,, uint256 n,,) = oracle.inputs();
-        assertEq(n, (600_000e6 * uint256(99_979_000) + 400_000e6 * uint256(1e8)) / 1_000_000e6);
+        assertEq(n, (600_000e6 * uint256(99_979_000) + 400_000e6 * uint256(150_000_000)) / 1_000_000e6);
+        assertLe(_answer(), 1e8); // final answer still capped and min-bounded
+    }
+
+    function test_VolatileCollateralValuedAtMarket() public {
+        FtMockToken weth = new FtMockToken("WETH", 18);
+        router.setFeed(address(weth), address(new FtMockFeed(CL, 8, 3_000e8)));
+        mr.addCollateral(address(weth), address(0));
+        weth.mint(address(mr), 100e18); // $300k
+        ftUsd.mint(address(this), 300_000e6);
+        core.setDebt(1_300_000e6);
+        (,,, uint256 n,,) = oracle.inputs();
+        assertEq(n, (600_000e6 * uint256(99_979_000) + 400_000e6 * uint256(99_885_000) + 300_000e6 * 1e8) / 1_300_000e6);
     }
 
     function test_LiabilitiesUseLargerOfSupplyAndCoreDebt() public {
@@ -472,17 +494,59 @@ contract FtUSDPriceOracleTest is Test {
         assertGt(_answer(), 0.99e8);
     }
 
-    function test_UnverifiableShareBoundary() public {
-        // Held: USDC 600k + USDT 400k (priced ≈ $999,414) + X unverifiable at $1.
+    function test_UnverifiedCoinNavDistrustBoundary() public {
+        usdcUsd.set(1e8, block.timestamp);
+        usdtUsd.set(1e8, block.timestamp);
         FtMockToken x = new FtMockToken("X", 6);
         mr.addCollateral(address(x), address(0));
         router.setFeed(address(x), address(new FtMockFeed(address(0xAE11), 8, 1e8)));
-        uint256 priced = (600_000e6 * uint256(99_979_000) + 400_000e6 * uint256(99_885_000)) / 1e8; // 6-dec USD
-        uint256 atLimit = priced / 9; // unverifiable / (priced + unverifiable) == 10% (rounded down)
-        x.mint(address(mr), atLimit);
-        assertTrue(_navOk());
-        x.mint(address(mr), 1);
+        x.mint(address(mr), 1e6); // a held coin without a verifiable feed
+
+        usdtWrap.setCapital(300_000e6); // NAV exactly $0.90
+        (,, bool nOk, uint256 n,,) = oracle.inputs();
+        assertTrue(nOk);
+        assertEq(n, 90_000_000);
+
+        usdtWrap.setCapital(300_000e6 - 1); // just under $0.90
         assertFalse(_navOk());
+    }
+
+    function test_AllVerifiedRealLossAlwaysUsesNav() public {
+        usdcWrap.setCapital(60_000e6);
+        usdtWrap.setCapital(40_000e6); // 90% loss, every coin verifiable
+        (,, bool nOk, uint256 n,,) = oracle.inputs();
+        assertTrue(nOk);
+        assertLt(n, 10_000_000);
+        assertEq(_answer(), n);
+    }
+
+    function test_UnverifiedCoinWithLossFallsBackToCurveAndIssuer() public {
+        router.setFeed(address(usdt), address(new FtMockFeed(address(0xAE11), 8, 99_885_000)));
+        usdcWrap.setCapital(300_000e6);
+        assertFalse(_navOk());
+        (bool iOk, uint256 i,,, bool cOk, uint256 c) = oracle.inputs();
+        assertTrue(iOk && cOk);
+        assertEq(_answer(), i < c ? i : c);
+    }
+
+    // Curve liquidity floor.
+    function test_CurveBelowLiquidityFloorUnavailable() public {
+        curve.setBalances(60_000e6, 39_999e6); // 99,999 < 100,000
+        (,,,, bool cOk,) = oracle.inputs();
+        assertFalse(cOk);
+        assertEq(_answer(), 99_888_000); // issuer < NAV
+        curve.setBalances(60_000e6, 40_000e6); // exactly at the floor
+        (,,,, cOk,) = oracle.inputs();
+        assertTrue(cOk);
+    }
+
+    function test_CurveOneSidedSellOffStillCounts() public {
+        curve.setBalances(400_000e6, 0); // USDC side drained in a run
+        curve.setEma(2e18); // ftUSD ≈ 0.5 USDC
+        (,,,, bool cOk, uint256 c) = oracle.inputs();
+        assertTrue(cOk);
+        assertEq(_answer(), c);
+        assertLt(c, 0.51e8);
     }
 
     // F-3: gas-burning issuer contracts only disable the input they sit in.

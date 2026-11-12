@@ -69,6 +69,7 @@ interface IFtUSDCore {
 interface ICurveStableSwapNG {
     function coins(uint256 index) external view returns (address);
     function price_oracle(uint256 index) external view returns (uint256);
+    function balances(uint256 index) external view returns (uint256);
 }
 
 interface IOwnedFeed {
@@ -79,9 +80,10 @@ interface IOwnedFeed {
 /// @notice AggregatorV3-compatible ftUSD/USD price for USD8 settlement, equal to the lowest of:
 ///         1. the issuer's ftUSD/USD feed (mint/redeem quote; ignores backing);
 ///         2. an on-chain NAV: Σ MintAndRedeem collateral (idle + wrapper share of
-///            `valueOfCapital()`) × that coin's Chainlink USD price (capped at $1),
-///            divided by max(ftUSD supply, FtUSDCore debt);
-///         3. the Curve ftUSD/USDC EMA (`price_oracle`) × Chainlink USDC/USD,
+///            `valueOfCapital()`) × that coin's Chainlink USD price, divided by
+///            max(ftUSD supply, FtUSDCore debt);
+///         3. the Curve ftUSD/USDC EMA (`price_oracle`) × Chainlink USDC/USD, used only
+///            while the pool holds at least `MIN_CURVE_LIQUIDITY` (ftUSD + USDC),
 ///         then capped at $1.00. Taking the minimum means no single input can raise the
 ///         price, and the cap means USD8 never values ftUSD above par.
 /// @dev Liveness: any one input may fail without blocking settlement. The issuer feed is
@@ -102,12 +104,19 @@ interface IOwnedFeed {
 ///      "last good price", deviation clamp and stale fallback. The aggregator must be owned
 ///      by `CHAINLINK_FEED_OWNER` (Chainlink's proxy owner); any other feed counts that
 ///      collateral as zero (conservative). A stale or invalid Chainlink round makes the
-///      whole NAV input unavailable rather than zeroing a real asset. Collateral without a
-///      verifiable feed is measured at $1 to decide: if it exceeds
-///      `MAX_UNVERIFIABLE_BACKING_BPS` of held backing (e.g. Chainlink rotates its proxy
-///      owner, or the issuer moves major coins to its own adapters), NAV is unavailable
-///      rather than understated, so the answer cannot collapse to dust. Below that share the
-///      unverifiable coins count as zero (conservative).
+///      whole NAV input unavailable rather than zeroing a real asset. If any held coin was
+///      counted as zero this way AND the resulting NAV is below `NAV_DISTRUST_BELOW`, NAV is
+///      unavailable: the shortfall may be our missing price rather than a real loss (e.g.
+///      Chainlink rotates its proxy owner, or the issuer moves major coins to its own
+///      adapters), so Curve and the issuer feed price ftUSD instead of a collapsed NAV.
+///      With every held coin verifiably priced, NAV is always used, however low.
+///      Collateral prices are not capped per coin (volatile collateral is valued at market);
+///      the final answer is still capped at $1.
+///
+///      Curve liveness: below `MIN_CURVE_LIQUIDITY` total pool balance (both coins, so a
+///      one-sided sell-off does not hide the crash) the pool is treated as unavailable.
+///      USD8 settlement takes the median of 24 hourly readings of this oracle, so moving
+///      the payout price via Curve requires holding the pool off-market for 12+ hours.
 ///
 ///      Collateral is discovered live from MintAndRedeem, so newly added coins are counted
 ///      automatically. Assets of other FtUSDCore modules are not counted while their debt
@@ -123,9 +132,11 @@ contract FtUSDPriceOracle is IAggregatorV3 {
     uint8 public constant DECIMALS = 8;
     uint256 public constant ONE_USD = 1e8;
     uint256 public constant MAX_COLLATERALS = 32;
-    /// @notice NAV is unavailable when unverifiably priced collateral (valued at $1) exceeds
-    ///         this share of held backing; below it, that collateral counts as zero.
-    uint256 public constant MAX_UNVERIFIABLE_BACKING_BPS = 1_000;
+    /// @notice When any held collateral lacks a verifiable feed (counted as zero), a NAV below
+    ///         this (8 decimals, $0.90) is treated as unreliable and NAV is unavailable.
+    uint256 public constant NAV_DISTRUST_BELOW = 90_000_000;
+    /// @notice Minimum Curve pool balance (ftUSD + USDC, 6 decimals) for the Curve input.
+    uint256 public constant MIN_CURVE_LIQUIDITY = 100_000e6;
     /// @notice USD8 settlement rejects rounds older than this (maxOracleStaleness, mainnet).
     uint256 public constant SETTLEMENT_MAX_STALENESS = 36 hours;
     uint256 public constant ISSUER_GAS_LIMIT = 500_000;
@@ -155,6 +166,7 @@ contract FtUSDPriceOracle is IAggregatorV3 {
     error StaleCollateralFeed(address feed, uint256 updatedAt);
     error StaleIssuerFeed(uint256 updatedAt);
     error NoVerifiableCollateralPrice();
+    error InsufficientCurveLiquidity(uint256 balance);
     error InsufficientGas(uint256 gasLeft);
     error NoFtUSDLiabilities();
     error TooManyCollaterals(uint256 count);
@@ -184,6 +196,7 @@ contract FtUSDPriceOracle is IAggregatorV3 {
         if (IAggregatorV3(c.usdcUsdFeed).decimals() != DECIMALS) revert InvalidConfig();
         if (IOwnedFeed(c.usdcUsdFeed).owner() != c.chainlinkFeedOwner) revert InvalidConfig();
         if (IERC20Metadata(c.ftUsd).decimals() != FTUSD_DECIMALS) revert InvalidConfig();
+        if (IERC20Metadata(c.usdc).decimals() != FTUSD_DECIMALS) revert InvalidConfig();
         if (IFtUSDCore(c.ftUsdCore).ftUSD() != c.ftUsd) revert InvalidConfig();
 
         address coin0 = ICurveStableSwapNG(c.curvePool).coins(0);
@@ -292,21 +305,17 @@ contract FtUSDPriceOracle is IAggregatorV3 {
 
         IFtOracleRouter router = IFtOracleRouter(MINT_AND_REDEEM.oracle());
         uint256 backingUsdWad;
-        uint256 unverifiableUsdWad;
-        bool anyHeld;
+        bool anyUnverified;
         updatedAt = type(uint256).max;
 
         for (uint256 i; i < count; ++i) {
             address token = MINT_AND_REDEEM.collateralAt(i);
             uint256 amount = _collateralHeld(token);
             if (amount == 0) continue;
-            anyHeld = true;
 
-            uint256 unit = 10 ** IERC20Metadata(token).decimals();
             (address agg,,,,,) = router.priceFeed(token);
             if (!_isChainlinkFeed(agg)) {
-                // Unverifiable price: excluded from NAV, but tracked at $1 for the share check.
-                unverifiableUsdWad += Math.mulDiv(amount, WAD, unit);
+                anyUnverified = true; // unverifiable price: counts as zero
                 continue;
             }
 
@@ -314,28 +323,26 @@ contract FtUSDPriceOracle is IAggregatorV3 {
             if (block.timestamp - feedUpdatedAt > MAX_FEED_AGE) {
                 revert StaleCollateralFeed(agg, feedUpdatedAt);
             }
-            backingUsdWad += Math.mulDiv(amount, Math.min(usd, ONE_USD) * 1e10, unit);
+            backingUsdWad += Math.mulDiv(amount, usd * 1e10, 10 ** IERC20Metadata(token).decimals());
             if (feedUpdatedAt < updatedAt) updatedAt = feedUpdatedAt;
-        }
-
-        // Too much backing without a verifiable price: unknown, not zero.
-        if (unverifiableUsdWad * 10_000 > (backingUsdWad + unverifiableUsdWad) * MAX_UNVERIFIABLE_BACKING_BPS) {
-            revert NoVerifiableCollateralPrice();
-        }
-
-        if (updatedAt == type(uint256).max) {
-            // Collateral held but none verifiably priced (incl. dust that rounds to zero).
-            if (anyHeld) revert NoVerifiableCollateralPrice();
-            // Nothing held at all: genuine zero backing; timestamp falls back to USDC/USD.
-            (, updatedAt) = _usdcRoundMeta();
         }
 
         // backingUsdWad (18 dec) / liabilities (6 dec) → USD per ftUSD at 8 decimals.
         price = Math.mulDiv(backingUsdWad, ONE_USD, liabilities * 1e12);
+
+        // A low NAV that may come from our missing prices is unknown, not a loss.
+        if (anyUnverified && price < NAV_DISTRUST_BELOW) revert NoVerifiableCollateralPrice();
+
+        // Nothing priced and nothing unverified means nothing held: genuine zero backing;
+        // timestamp falls back to USDC/USD.
+        if (updatedAt == type(uint256).max) (, updatedAt) = _usdcRoundMeta();
     }
 
     /// @notice Curve EMA ftUSD price in USDC × Chainlink USDC/USD (8 decimals) and USDC/USD updatedAt.
     function curvePrice() external view returns (uint256 price, uint256 updatedAt) {
+        uint256 liquidity = CURVE_POOL.balances(0) + CURVE_POOL.balances(1);
+        if (liquidity < MIN_CURVE_LIQUIDITY) revert InsufficientCurveLiquidity(liquidity);
+
         uint256 ema = CURVE_POOL.price_oracle(0);
         if (ema == 0) revert InvalidConfig();
         uint256 ftUsdInUsdcWad = CURVE_FTUSD_IS_COIN0 ? Math.mulDiv(WAD, WAD, ema) : ema;
