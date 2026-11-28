@@ -18,6 +18,7 @@ contract USD8SavingsBootstrapTest is Test {
     address constant GOVERNANCE = address(0xBEEF);
     address constant SEED_SINK = address(0xdead);
     uint256 constant SEED_USDC = 100e6;
+    uint256 constant SEED_USD8 = 100e18;
     uint256 constant MAX_RATE = 20e16 / uint256(365 days);
 
     Registry registry;
@@ -53,13 +54,13 @@ contract USD8SavingsBootstrapTest is Test {
 
     function _bootstrap() internal returns (USD8SavingsBootstrap.Deployment memory d) {
         USD8SavingsBootstrap bootstrap = new USD8SavingsBootstrap(address(this));
-        usdc.mint(address(bootstrap), SEED_USDC);
+        _mint(address(this), SEED_USDC);
+        usd8.approve(address(bootstrap), SEED_USD8);
         d = bootstrap.run(
             USD8SavingsBootstrap.Config({
                 vaultFactory: address(vaultFactory),
                 usd8: usd8,
-                treasury: treasury,
-                seedUsdc: SEED_USDC,
+                seedUsd8: SEED_USD8,
                 seedSink: SEED_SINK,
                 governance: GOVERNANCE,
                 maxRate: MAX_RATE,
@@ -73,11 +74,11 @@ contract USD8SavingsBootstrapTest is Test {
         USD8SavingsBootstrap.Deployment memory d = _bootstrap();
         IVaultV2 vault = IVaultV2(d.vault);
         sUSD8MorphoProfitForwarder forwarder = sUSD8MorphoProfitForwarder(d.forwarder);
-        uint256 seedUsd8 = SEED_USDC * treasury.USDC_TO_USD8_SCALE();
+        uint256 seedUsd8 = SEED_USD8;
 
         assertTrue(vaultFactory.isVaultV2(d.vault));
         assertEq(vault.asset(), address(usd8));
-        assertEq(vault.name(), "Savings USD8");
+        assertEq(vault.name(), "sUSD8");
         assertEq(vault.symbol(), "sUSD8");
         assertEq(vault.owner(), GOVERNANCE);
         assertEq(vault.curator(), GOVERNANCE);
@@ -95,9 +96,9 @@ contract USD8SavingsBootstrapTest is Test {
         assertEq(usd8.balanceOf(d.vault), seedUsd8);
         assertEq(address(forwarder.vault()), d.vault);
         assertEq(address(forwarder.asset()), address(usd8));
-        assertEq(usdc.balanceOf(d.bootstrap), 0);
         assertEq(usd8.balanceOf(d.bootstrap), 0);
-        assertEq(usdc.allowance(d.bootstrap, address(treasury)), 0);
+        assertEq(usd8.balanceOf(address(this)), 0, "seed pulled from the owner");
+        assertEq(usd8.allowance(address(this), d.bootstrap), 0, "owner approval fully used");
         assertEq(usd8.allowance(d.bootstrap, d.vault), 0);
         assertEq(vault.executableAt(abi.encodeCall(IVaultV2.setIsAllocator, (d.bootstrap, true))), 0);
         assertEq(vault.executableAt(abi.encodeCall(IVaultV2.setIsAllocator, (d.bootstrap, false))), 0);
@@ -110,12 +111,12 @@ contract USD8SavingsBootstrapTest is Test {
 
     function test_RunIsOwnerOnlyAndOneShot() public {
         USD8SavingsBootstrap bootstrap = new USD8SavingsBootstrap(address(this));
-        usdc.mint(address(bootstrap), SEED_USDC);
+        _mint(address(this), SEED_USDC);
+        usd8.approve(address(bootstrap), SEED_USD8);
         USD8SavingsBootstrap.Config memory c = USD8SavingsBootstrap.Config({
             vaultFactory: address(vaultFactory),
             usd8: usd8,
-            treasury: treasury,
-            seedUsdc: SEED_USDC,
+            seedUsd8: SEED_USD8,
             seedSink: SEED_SINK,
             governance: GOVERNANCE,
             maxRate: MAX_RATE,
@@ -127,6 +128,47 @@ contract USD8SavingsBootstrapTest is Test {
         bootstrap.run(c);
         vm.expectRevert(USD8SavingsBootstrap.AlreadyExecuted.selector);
         bootstrap.run(c);
+    }
+
+    function _config() internal view returns (USD8SavingsBootstrap.Config memory) {
+        return USD8SavingsBootstrap.Config({
+            vaultFactory: address(vaultFactory),
+            usd8: usd8,
+            seedUsd8: SEED_USD8,
+            seedSink: SEED_SINK,
+            governance: GOVERNANCE,
+            maxRate: MAX_RATE,
+            salt: keccak256("sUSD8")
+        });
+    }
+
+    function test_ZeroSeedReverts() public {
+        USD8SavingsBootstrap bootstrap = new USD8SavingsBootstrap(address(this));
+        USD8SavingsBootstrap.Config memory c = _config();
+        c.seedUsd8 = 0;
+        vm.expectRevert(USD8SavingsBootstrap.InvalidSeed.selector);
+        bootstrap.run(c);
+    }
+
+    function test_RunWithoutOwnerApprovalRevertsAtomically() public {
+        USD8SavingsBootstrap bootstrap = new USD8SavingsBootstrap(address(this));
+        _mint(address(this), SEED_USDC); // owner holds USD8 but has not approved
+        vm.expectRevert();
+        bootstrap.run(_config());
+        assertFalse(bootstrap.executed(), "nothing happened");
+        assertEq(usd8.balanceOf(address(this)), SEED_USD8);
+    }
+
+    /// The minimum seed (1 wei of USD8) works end to end.
+    function test_OneWeiSeedWorks() public {
+        USD8SavingsBootstrap bootstrap = new USD8SavingsBootstrap(address(this));
+        _mint(address(this), 1);
+        usd8.approve(address(bootstrap), 1);
+        USD8SavingsBootstrap.Config memory c = _config();
+        c.seedUsd8 = 1;
+        USD8SavingsBootstrap.Deployment memory d = bootstrap.run(c);
+        assertEq(IVaultV2(d.vault).balanceOf(SEED_SINK), 1);
+        assertEq(IVaultV2(d.vault).totalAssets(), 1);
     }
 
     function _mint(address to, uint256 usdcAmount) internal {

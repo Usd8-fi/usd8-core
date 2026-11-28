@@ -14,15 +14,16 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {IVaultV2} from "vault-v2/src/interfaces/IVaultV2.sol";
 import {IVaultV2Factory} from "vault-v2/src/interfaces/IVaultV2Factory.sol";
 import {USD8} from "../USD8.sol";
-import {Treasury} from "../Treasury.sol";
 import {sUSD8MorphoProfitForwarder} from "../savings/sUSD8MorphoProfitForwarder.sol";
 
 /// @title USD8 Savings Bootstrap
 /// @notice Deploys, configures, and seeds a Morpho Vault V2 USD8 savings vault once,
 ///         plus its Treasury profit forwarder.
 /// @dev The vault has no adapters: deposits stay idle in the vault and profit is
-///      forwarded into it, released by `maxRate`. Seed shares are irrecoverable
-///      only when `seedSink` is an irrecoverable address.
+///      forwarded into it, released by `maxRate`. The seed is USD8 pulled from the
+///      owner during {run} (the owner approves this contract first), so the
+///      bootstrap is never pre-funded and holds nothing afterwards. Seed shares are
+///      irrecoverable only when `seedSink` is an irrecoverable address.
 contract USD8SavingsBootstrap {
     using SafeERC20 for IERC20;
 
@@ -35,8 +36,7 @@ contract USD8SavingsBootstrap {
     struct Config {
         address vaultFactory;
         USD8 usd8;
-        Treasury treasury;
-        uint256 seedUsdc;
+        uint256 seedUsd8;
         address seedSink;
         address governance;
         uint256 maxRate;
@@ -50,6 +50,7 @@ contract USD8SavingsBootstrap {
     error AlreadyExecuted();
     error InvalidAddress();
     error InvalidFactory();
+    error InvalidSeed();
     error ConfigurationCallFailed(bytes data);
 
     /// @param owner_ Account allowed to call {run}. Passed explicitly (rather than taken
@@ -64,10 +65,10 @@ contract USD8SavingsBootstrap {
         if (msg.sender != owner) revert NotOwner();
         if (executed) revert AlreadyExecuted();
         if (
-            config.vaultFactory == address(0) || address(config.usd8) == address(0)
-                || address(config.treasury) == address(0) || config.seedSink == address(0)
+            config.vaultFactory == address(0) || address(config.usd8) == address(0) || config.seedSink == address(0)
                 || config.governance == address(0)
         ) revert InvalidAddress();
+        if (config.seedUsd8 == 0) revert InvalidSeed();
         executed = true;
         d.bootstrap = address(this);
 
@@ -76,7 +77,7 @@ contract USD8SavingsBootstrap {
         if (!factory.isVaultV2(d.vault)) revert InvalidFactory();
         IVaultV2 vault = IVaultV2(d.vault);
 
-        vault.setName("Savings USD8");
+        vault.setName("sUSD8");
         vault.setSymbol("sUSD8");
         vault.setCurator(address(this));
 
@@ -85,12 +86,10 @@ contract USD8SavingsBootstrap {
         _execute(vault, abi.encodeCall(IVaultV2.setIsAllocator, (address(this), true)));
         vault.setMaxRate(config.maxRate);
 
-        IERC20 usdc = IERC20(address(config.treasury.USDC()));
-        usdc.forceApprove(address(config.treasury), config.seedUsdc);
-        config.treasury.mintUSD8(config.seedUsdc);
-        uint256 seedUsd8 = config.seedUsdc * config.treasury.USDC_TO_USD8_SCALE();
-        IERC20(address(config.usd8)).forceApprove(d.vault, seedUsd8);
-        vault.deposit(seedUsd8, config.seedSink);
+        IERC20 usd8 = IERC20(address(config.usd8));
+        usd8.safeTransferFrom(msg.sender, address(this), config.seedUsd8);
+        usd8.forceApprove(d.vault, config.seedUsd8);
+        vault.deposit(config.seedUsd8, config.seedSink);
 
         _execute(vault, abi.encodeCall(IVaultV2.setIsAllocator, (config.governance, true)));
         _execute(vault, abi.encodeCall(IVaultV2.setIsAllocator, (address(this), false)));

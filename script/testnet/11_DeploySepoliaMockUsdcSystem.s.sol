@@ -222,13 +222,15 @@ contract DeploySepoliaMockUsdcSystemScript is Script {
 
         USD8SavingsBootstrap bootstrap = new USD8SavingsBootstrap(_bootstrapOwner());
         s.savingsBootstrap = address(bootstrap);
-        IERC20(s.usdc).safeTransfer(s.savingsBootstrap, SEED_USDC);
+        // The bootstrap pulls its USD8 seed from the owner (the broadcaster) during run.
+        IERC20(s.usdc).forceApprove(address(s.treasury), SEED_USDC);
+        s.treasury.mintUSD8(SEED_USDC);
+        IERC20(address(s.usd8)).forceApprove(s.savingsBootstrap, SEED_USDC * s.treasury.USDC_TO_USD8_SCALE());
         USD8SavingsBootstrap.Deployment memory savings = bootstrap.run(
             USD8SavingsBootstrap.Config({
                 vaultFactory: r.morphoVaultV2Factory,
                 usd8: s.usd8,
-                treasury: s.treasury,
-                seedUsdc: SEED_USDC,
+                seedUsd8: SEED_USDC * s.treasury.USDC_TO_USD8_SCALE(),
                 seedSink: SEED_SINK,
                 governance: r.timelock,
                 maxRate: SUSD8_MAX_RATE,
