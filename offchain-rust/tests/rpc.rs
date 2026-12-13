@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use usd8_settlement::rpc::{
-    HttpRpc, LogFilter, Rpc, RpcError, RpcMetrics, get_logs_chunked, validate_rpc_endpoint,
+    HttpRpc, LogFilter, Rpc, RpcError, RpcMetrics, get_logs_adaptive, get_logs_chunked,
+    validate_rpc_endpoint,
 };
 
 async fn mock_http(responses: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
@@ -725,4 +726,215 @@ async fn returned_logs_are_bound_to_requested_range_filter_and_position() {
     conflicting["logIndex"] = json!("0x0");
     let duplicate = rejected_static_logs(vec![first, conflicting], filter()).await;
     assert!(duplicate.contains("duplicate log position"));
+}
+
+/// Provider that refuses any eth_getLogs span wider than `max_blocks` and silently truncates
+/// each response at `cap` results (like FakeLogs).
+#[derive(Clone)]
+struct RangeLimitedLogs {
+    inner: FakeLogs,
+    max_blocks: Option<u64>,
+}
+
+#[async_trait]
+impl Rpc for RangeLimitedLogs {
+    async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        if let Some(max_blocks) = self.max_blocks {
+            let block = |key: &str| {
+                u64::from_str_radix(
+                    params[0][key].as_str().unwrap().trim_start_matches("0x"),
+                    16,
+                )
+                .unwrap()
+            };
+            let (from, to) = (block("fromBlock"), block("toBlock"));
+            if to - from + 1 > max_blocks {
+                self.inner.calls.lock().unwrap().push((from, to));
+                return Err(RpcError::JsonRpc {
+                    code: -32000,
+                    message: format!("exceed maximum block range: {max_blocks}"),
+                });
+            }
+        }
+        self.inner.request(method, params).await
+    }
+
+    fn metrics(&self) -> RpcMetrics {
+        RpcMetrics::default()
+    }
+}
+
+fn range_limited_logs(logs: Vec<Value>, cap: usize, max_blocks: Option<u64>) -> RangeLimitedLogs {
+    RangeLimitedLogs {
+        inner: FakeLogs {
+            logs: Arc::new(logs),
+            cap,
+            calls: Arc::new(Mutex::new(Vec::new())),
+            error: None,
+        },
+        max_blocks,
+    }
+}
+
+fn blocks(logs: &[usd8_settlement::rpc::RpcLog]) -> Vec<u64> {
+    logs.iter().map(|entry| entry.block_number).collect()
+}
+
+const SPAN_FROM: u64 = 26_211_065;
+const SPAN_TO: u64 = 26_624_255; // 413,191 blocks: the mainnet USD8 scoring history.
+
+#[tokio::test]
+async fn adaptive_reads_a_sparse_history_in_one_request_when_the_provider_allows_it() {
+    let source = vec![
+        log(SPAN_FROM, 0),
+        log(SPAN_FROM + 200_000, 1),
+        log(SPAN_TO, 2),
+    ];
+    let rpc = range_limited_logs(source, 1_000, None);
+
+    let (logs, metrics) = get_logs_adaptive(&rpc, &filter(), SPAN_FROM, SPAN_TO, 1_000)
+        .await
+        .unwrap();
+
+    assert_eq!(blocks(&logs), vec![SPAN_FROM, SPAN_FROM + 200_000, SPAN_TO]);
+    assert_eq!(metrics.requests, 1);
+    assert_eq!(
+        rpc.inner.calls.lock().unwrap().as_slice(),
+        [(SPAN_FROM, SPAN_TO)]
+    );
+    // The fixed 5,000-block reader needs one request per chunk for the same answer.
+    let chunked = range_limited_logs(
+        vec![
+            log(SPAN_FROM, 0),
+            log(SPAN_FROM + 200_000, 1),
+            log(SPAN_TO, 2),
+        ],
+        1_000,
+        None,
+    );
+    let (chunked_logs, chunked_metrics) =
+        get_logs_chunked(&chunked, &filter(), SPAN_FROM, SPAN_TO, 5_000, 1_000)
+            .await
+            .unwrap();
+    assert_eq!(blocks(&chunked_logs), blocks(&logs));
+    assert_eq!(chunked_metrics.requests, 83);
+}
+
+#[tokio::test]
+async fn adaptive_learns_a_provider_range_limit_once_and_reuses_it() {
+    let source = (0..40u64)
+        .map(|index| log(SPAN_FROM + index * 10_007, index))
+        .collect::<Vec<_>>();
+    let expected = (0..40u64)
+        .map(|index| SPAN_FROM + index * 10_007)
+        .collect::<Vec<_>>();
+    let rpc = range_limited_logs(source, 1_000, Some(50_000));
+
+    let (logs, metrics) = get_logs_adaptive(&rpc, &filter(), SPAN_FROM, SPAN_TO, 1_000)
+        .await
+        .unwrap();
+
+    assert_eq!(blocks(&logs), expected);
+    let calls = rpc.inner.calls.lock().unwrap().clone();
+    let refused = calls
+        .iter()
+        .filter(|(from, to)| to - from + 1 > 50_000)
+        .count() as u64;
+    // Four halvings take 413,191 blocks below 50,000; after that every request is accepted.
+    assert_eq!(refused, 4);
+    assert_eq!(metrics.errors, refused);
+    assert_eq!(metrics.bisections, refused);
+    // Halving settles on a 25,825-block window: 16 pieces plus the 4 refusals, versus 83
+    // requests for the fixed 5,000-block reader.
+    assert!(metrics.requests <= 22, "{} requests", metrics.requests);
+    // No refused request is retried at a width that was already refused.
+    let first_accepted = calls
+        .iter()
+        .position(|(from, to)| to - from < 50_000)
+        .unwrap();
+    assert!(
+        calls[first_accepted..]
+            .iter()
+            .all(|(from, to)| to - from < 50_000)
+    );
+}
+
+#[tokio::test]
+async fn adaptive_bisects_dense_ranges_to_stay_complete_without_narrowing_the_window() {
+    // 12 logs inside 12 consecutive blocks; the provider silently truncates at 3.
+    let source = (0..12u64)
+        .map(|index| log(SPAN_FROM + 100 + index, index))
+        .collect::<Vec<_>>();
+    let rpc = range_limited_logs(source, 3, None);
+
+    let (logs, metrics) = get_logs_adaptive(&rpc, &filter(), SPAN_FROM, SPAN_TO, 3)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        blocks(&logs),
+        (0..12u64)
+            .map(|index| SPAN_FROM + 100 + index)
+            .collect::<Vec<_>>()
+    );
+    assert!(metrics.bisections > 0);
+    assert_eq!(metrics.errors, 0);
+}
+
+#[tokio::test]
+async fn adaptive_single_block_saturation_uses_complete_block_receipts() {
+    for log_error in [false, true] {
+        let rpc = ReceiptFallback {
+            logs: Arc::new(vec![log(5, 0), log(5, 1), log(5, 2), log(5, 3)]),
+            calls: Arc::new(Mutex::new(Vec::new())),
+            log_error,
+        };
+        let (logs, _) = get_logs_adaptive(&rpc, &filter(), 5, 5, 3).await.unwrap();
+        assert_eq!(logs.len(), 4);
+        assert_eq!(
+            rpc.calls.lock().unwrap().as_slice(),
+            [
+                "eth_getLogs",
+                "eth_getBlockByNumber",
+                "eth_getBlockReceipts"
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn adaptive_fails_closed_on_unrelated_errors_and_bad_policy() {
+    let failing = FakeLogs {
+        logs: Arc::new(vec![]),
+        cap: 3,
+        calls: Arc::new(Mutex::new(Vec::new())),
+        error: Some("rate limit exceeded".to_owned()),
+    };
+    assert!(
+        get_logs_adaptive(&failing, &filter(), SPAN_FROM, SPAN_TO, 3)
+            .await
+            .is_err()
+    );
+    assert_eq!(failing.calls.lock().unwrap().len(), 1);
+
+    let http_408 = Http408Logs::default();
+    assert!(
+        get_logs_adaptive(&http_408, &filter(), 1, 20, 1_000)
+            .await
+            .is_err()
+    );
+    assert_eq!(*http_408.calls.lock().unwrap(), 1);
+
+    let empty = StaticLogs {
+        logs: Arc::new(Vec::new()),
+    };
+    for cap in [0, 1_000_000] {
+        assert!(matches!(
+            get_logs_adaptive(&empty, &filter(), 1, 2, cap).await,
+            Err(RpcError::InvalidLogPolicy)
+        ));
+    }
+    let (logs, metrics) = get_logs_adaptive(&empty, &filter(), 9, 8, 3).await.unwrap();
+    assert!(logs.is_empty());
+    assert_eq!(metrics.requests, 0);
 }

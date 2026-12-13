@@ -4,7 +4,9 @@ use crate::abi::{
 use crate::config::BootstrapConfig;
 use crate::engine::is_circular_pool;
 use crate::incident_open::MAX_INCIDENT_OPEN_SAMPLES;
-use crate::rpc::{LogFilter, LogMetrics, Rpc, RpcError, RpcLog, get_logs_chunked};
+use crate::rpc::{
+    LogFilter, LogMetrics, LogRange, Rpc, RpcError, RpcLog, get_logs, get_logs_chunked,
+};
 use crate::{Address, ClaimEvent, EventKind};
 use alloy_primitives::{Address as AlloyAddress, B256, Bytes, U256, address};
 use alloy_sol_types::{SolCall, SolEvent};
@@ -2047,6 +2049,28 @@ pub async fn erc20_transfers_for_accounts<R: Rpc + ?Sized>(
     max_range: u64,
     result_cap: usize,
 ) -> Result<(Vec<TokenTransfer>, LogMetrics), ChainError> {
+    erc20_transfers_for_accounts_in(
+        rpc,
+        token,
+        accounts,
+        from_block,
+        to_block,
+        LogRange::Chunked(max_range),
+        result_cap,
+    )
+    .await
+}
+
+/// [`erc20_transfers_for_accounts`] with an explicit request-splitting strategy.
+pub async fn erc20_transfers_for_accounts_in<R: Rpc + ?Sized>(
+    rpc: &R,
+    token: Address,
+    accounts: &BTreeSet<Address>,
+    from_block: u64,
+    to_block: u64,
+    range: LogRange,
+    result_cap: usize,
+) -> Result<(Vec<TokenTransfer>, LogMetrics), ChainError> {
     if to_block < from_block || accounts.is_empty() {
         return Ok((Vec::new(), LogMetrics::default()));
     }
@@ -2078,20 +2102,20 @@ pub async fn erc20_transfers_for_accounts<R: Rpc + ?Sized>(
         ];
         let [outgoing_filter, incoming_filter] = filters;
         let (outgoing, incoming) = tokio::try_join!(
-            get_logs_chunked(
+            get_logs(
                 rpc,
                 &outgoing_filter,
                 from_block,
                 to_block,
-                max_range,
+                range,
                 result_cap
             ),
-            get_logs_chunked(
+            get_logs(
                 rpc,
                 &incoming_filter,
                 from_block,
                 to_block,
-                max_range,
+                range,
                 result_cap
             )
         )?;

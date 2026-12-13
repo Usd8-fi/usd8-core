@@ -11,10 +11,10 @@ use usd8_score_core::{
 use usd8_settlement::Address;
 use usd8_settlement::chain::{
     BlockAnchor, ChainError, ScoredToken, TokenTransfer, balance_of_at, block_by_number, chain_id,
-    defi_insurance_at, erc20_transfers_for_accounts, finalized_block, score_config_and_spent_at,
+    defi_insurance_at, erc20_transfers_for_accounts_in, finalized_block, score_config_and_spent_at,
 };
 use usd8_settlement::config::LOG_RESULT_CAP;
-use usd8_settlement::rpc::{LogMetrics, Rpc};
+use usd8_settlement::rpc::{LogMetrics, LogRange, Rpc};
 use usd8_settlement::score::score_cutoff_block;
 
 // 4: checkpoints carry the balance changes inside the holding window and
@@ -22,9 +22,10 @@ use usd8_settlement::score::score_cutoff_block;
 const CHECKPOINT_SCHEMA_VERSION: u32 = 4;
 pub const SCORE_SNAPSHOT_VERSION: u32 = 4;
 const MAX_PARALLEL_TOKEN_REPLAYS: usize = 4;
-// Score-only performance bound. Settlement continues to pass the committed
-// MAX_LOG_RANGE (1,000); all generic reader result and bisection bounds remain.
-const SCORE_MAX_INITIAL_LOG_RANGE: u64 = 5_000;
+// Score replay asks for the whole catch-up range per request and only narrows when the
+// provider refuses, so cost follows the account's transfer count, not elapsed blocks.
+// Settlement keeps the committed MAX_LOG_RANGE (1,000) chunking.
+const SCORE_LOG_RANGE: LogRange = LogRange::Adaptive;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScoreNetwork {
@@ -709,13 +710,13 @@ async fn score_to_block<R: Rpc + ?Sized>(
                 let cursor = checkpoint_cursor(&checkpoint)?;
                 let start_balance = checkpoint_balance(&checkpoint)?;
                 let (transfer_metrics, token_advanced, token_events) = if cursor < target_block {
-                    let (transfers, transfer_metrics) = erc20_transfers_for_accounts(
+                    let (transfers, transfer_metrics) = erc20_transfers_for_accounts_in(
                         rpc,
                         scored.token,
                         tracked,
                         cursor + 1,
                         target_block,
-                        SCORE_MAX_INITIAL_LOG_RANGE,
+                        SCORE_LOG_RANGE,
                         LOG_RESULT_CAP,
                     )
                     .await?;

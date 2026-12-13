@@ -980,9 +980,15 @@ pub async fn get_logs_chunked<R: Rpc + ?Sized>(
         chunk_start = chunk_end + 1;
     }
 
+    sort_and_check_unique(&mut output)?;
+    metrics.elapsed_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+    Ok((output, metrics))
+}
+
+fn sort_and_check_unique(output: &mut [RpcLog]) -> Result<(), RpcError> {
     output.sort_by_key(|log| (log.block_number, log.log_index));
     let mut seen = HashSet::with_capacity(output.len());
-    for log in &output {
+    for log in output.iter() {
         if !seen.insert((log.block_number, log.log_index)) {
             return Err(RpcError::InvalidLog(format!(
                 "duplicate log position {}:{}",
@@ -990,6 +996,147 @@ pub async fn get_logs_chunked<R: Rpc + ?Sized>(
             )));
         }
     }
+    Ok(())
+}
+
+/// How a log query splits its block range into `eth_getLogs` requests.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LogRange {
+    /// Fixed chunks of at most this many blocks (see [`get_logs_chunked`]).
+    Chunked(u64),
+    /// Whole range first, narrowed only when the provider refuses (see [`get_logs_adaptive`]).
+    Adaptive,
+}
+
+pub async fn get_logs<R: Rpc + ?Sized>(
+    rpc: &R,
+    filter: &LogFilter,
+    from_block: u64,
+    to_block: u64,
+    range: LogRange,
+    result_cap: usize,
+) -> Result<(Vec<RpcLog>, LogMetrics), RpcError> {
+    match range {
+        LogRange::Chunked(max_range) => {
+            get_logs_chunked(rpc, filter, from_block, to_block, max_range, result_cap).await
+        }
+        LogRange::Adaptive => {
+            get_logs_adaptive(rpc, filter, from_block, to_block, result_cap).await
+        }
+    }
+}
+
+/// Reads every matching log in `from_block..=to_block`, asking for the whole range in one
+/// request first. Request count then depends on how many logs match, not on how many blocks
+/// have passed, which keeps sparse accounts cheap.
+///
+/// If the provider refuses a range as too wide (see `range_limited`), the window is halved and
+/// the smaller window is reused for the rest of the call, so a provider with a hard limit costs
+/// about `log2(span / limit)` refused requests plus one request per limit-sized piece.
+/// Completeness is unchanged from [`get_logs_chunked`]: a response that reaches `result_cap`
+/// is bisected (the window is not narrowed, since that depends on activity, not width), and a
+/// single block that still reaches it falls back to that block's complete receipts. The same
+/// request, transport-attempt, bisection and duration budgets apply, to the whole call.
+pub async fn get_logs_adaptive<R: Rpc + ?Sized>(
+    rpc: &R,
+    filter: &LogFilter,
+    from_block: u64,
+    to_block: u64,
+    result_cap: usize,
+) -> Result<(Vec<RpcLog>, LogMetrics), RpcError> {
+    if result_cap == 0 || result_cap > MAX_LOG_RESULT_CAP as usize {
+        return Err(RpcError::InvalidLogPolicy);
+    }
+    let filter = canonical_filter(filter)?;
+    if from_block > to_block {
+        return Ok((Vec::new(), LogMetrics::default()));
+    }
+    let started = Instant::now();
+    let transport_attempts_started = rpc.metrics().transport_attempts;
+    let transport_attempts_used = || {
+        rpc.metrics()
+            .transport_attempts
+            .saturating_sub(transport_attempts_started)
+    };
+    let mut metrics = LogMetrics::default();
+    let mut output = Vec::new();
+    let mut requests = 0u64;
+    let mut bisections = 0u64;
+    // Largest span (to - from) the provider is assumed to accept.
+    let mut window = to_block - from_block;
+    let mut pending = vec![(from_block, to_block)];
+
+    while let Some((from, to)) = pending.pop() {
+        if to - from > window {
+            let split = from + window;
+            pending.push((split + 1, to));
+            pending.push((from, split));
+            continue;
+        }
+        if requests >= MAX_LOG_REQUESTS_PER_CHUNK {
+            return Err(RpcError::LogBudgetExceeded("logical-request"));
+        }
+        if transport_attempts_used() >= MAX_LOG_TRANSPORT_ATTEMPTS_PER_CHUNK {
+            return Err(RpcError::LogBudgetExceeded("transport-attempt"));
+        }
+        let remaining = MAX_LOG_CHUNK_DURATION
+            .checked_sub(started.elapsed())
+            .ok_or(RpcError::LogBudgetExceeded("deadline"))?;
+        requests += 1;
+        metrics.requests += 1;
+        let fetched = tokio::time::timeout(remaining, fetch_logs(rpc, &filter, from, to))
+            .await
+            .map_err(|_| RpcError::LogBudgetExceeded("deadline"))?;
+        if transport_attempts_used() > MAX_LOG_TRANSPORT_ATTEMPTS_PER_CHUNK {
+            return Err(RpcError::LogBudgetExceeded("transport-attempt"));
+        }
+        let narrow = match fetched {
+            Ok(logs) if logs.len() < result_cap => {
+                output.extend(logs);
+                continue;
+            }
+            Ok(_) => false,
+            Err(error) if range_limited(&error) => {
+                metrics.errors += 1;
+                true
+            }
+            Err(error) => {
+                return Err(error);
+            }
+        };
+        if from == to {
+            if requests.saturating_add(2) > MAX_LOG_REQUESTS_PER_CHUNK {
+                return Err(RpcError::LogBudgetExceeded("logical-request"));
+            }
+            requests += 2;
+            metrics.requests += 2;
+            let remaining = MAX_LOG_CHUNK_DURATION
+                .checked_sub(started.elapsed())
+                .ok_or(RpcError::LogBudgetExceeded("deadline"))?;
+            let receipt_logs =
+                tokio::time::timeout(remaining, fetch_block_receipt_logs(rpc, &filter, from))
+                    .await
+                    .map_err(|_| RpcError::LogBudgetExceeded("deadline"))??;
+            if transport_attempts_used() > MAX_LOG_TRANSPORT_ATTEMPTS_PER_CHUNK {
+                return Err(RpcError::LogBudgetExceeded("transport-attempt"));
+            }
+            output.extend(receipt_logs);
+            continue;
+        }
+        if bisections >= MAX_LOG_BISECTIONS_PER_CHUNK {
+            return Err(RpcError::LogBudgetExceeded("bisection"));
+        }
+        bisections += 1;
+        metrics.bisections += 1;
+        let middle = from + (to - from) / 2;
+        if narrow {
+            window = window.min(middle - from);
+        }
+        pending.push((middle + 1, to));
+        pending.push((from, middle));
+    }
+
+    sort_and_check_unique(&mut output)?;
     metrics.elapsed_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
     Ok((output, metrics))
 }
