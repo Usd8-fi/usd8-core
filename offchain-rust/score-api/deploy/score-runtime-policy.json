@@ -19,6 +19,12 @@
         "dynamodb:Scan"
       ],
       "Resource": "arn:aws:dynamodb:eu-central-1:919437049909:table/usd8-score-checkpoints"
+    },
+    {
+      "Sid": "ReadFallbackDrpcKey",
+      "Effect": "Allow",
+      "Action": "ssm:GetParameter",
+      "Resource": "arn:aws:ssm:eu-central-1:919437049909:parameter/usd8/mainnet/score-api/drpc-key"
     }
   ]
 }

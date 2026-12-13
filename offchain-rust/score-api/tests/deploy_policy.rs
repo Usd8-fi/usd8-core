@@ -54,12 +54,20 @@ fn has_exact_runtime_permissions(policy: &Value) -> bool {
         permissions.push(permission);
     }
     permissions
-        == vec![serde_json::json!({
-            "Effect": "Allow",
-            // Scan is read-only and backs the stored score list (GET /scores).
-            "Action": ["dynamodb:GetItem", "dynamodb:Scan", "dynamodb:UpdateItem"],
-            "Resource": "arn:aws:dynamodb:eu-central-1:919437049909:table/usd8-score-checkpoints"
-        })]
+        == vec![
+            serde_json::json!({
+                "Effect": "Allow",
+                // Scan is read-only and backs the stored score list (GET /scores).
+                "Action": ["dynamodb:GetItem", "dynamodb:Scan", "dynamodb:UpdateItem"],
+                "Resource": "arn:aws:dynamodb:eu-central-1:919437049909:table/usd8-score-checkpoints"
+            }),
+            serde_json::json!({
+                "Effect": "Allow",
+                // Read-only, one parameter: the dedicated fallback dRPC key.
+                "Action": ["ssm:GetParameter"],
+                "Resource": "arn:aws:ssm:eu-central-1:919437049909:parameter/usd8/mainnet/score-api/drpc-key"
+            }),
+        ]
 }
 
 #[test]

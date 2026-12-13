@@ -108,12 +108,16 @@ struct ScoreNetworkConfig {
     name: String,
     registry: String,
     rpc_url: String,
+    /// Optional paid endpoint, used only after the primary RPC fails or stalls.
+    #[serde(default)]
+    fallback_rpc_url: Option<String>,
 }
 
 struct RuntimeNetwork {
     score: ScoreNetwork,
     registry: Address,
     rpc: HttpRpc,
+    fallback_rpc: Option<HttpRpc>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -124,6 +128,13 @@ struct WorkPolicy {
     failure_cooldown_seconds: u64,
     budget_window_seconds: u64,
     budget_max_attempts: u64,
+    /// Share of the calculation deadline given to the primary RPC before the
+    /// fallback (if configured) takes over for the remaining time.
+    #[serde(default = "default_primary_rpc_timeout_ms")]
+    primary_rpc_timeout_ms: u64,
+}
+fn default_primary_rpc_timeout_ms() -> u64 {
+    8_000
 }
 impl WorkPolicy {
     fn from_json(raw: Option<&str>) -> Result<Self, Error> {
@@ -137,6 +148,7 @@ impl WorkPolicy {
             || !(1..=3600).contains(&policy.failure_cooldown_seconds)
             || !(policy.lease_seconds..=86_400).contains(&policy.budget_window_seconds)
             || !(1..=1000).contains(&policy.budget_max_attempts)
+            || !(1..=25_000).contains(&policy.primary_rpc_timeout_ms)
         {
             return Err("invalid USD8_SCORE_WORK_POLICY_JSON bounds".into());
         }
@@ -151,6 +163,7 @@ impl Default for WorkPolicy {
             failure_cooldown_seconds: 30,
             budget_window_seconds: 60,
             budget_max_attempts: 10,
+            primary_rpc_timeout_ms: default_primary_rpc_timeout_ms(),
         }
     }
 }
@@ -180,6 +193,10 @@ fn network_configs_from_json(raw: &str) -> Result<BTreeMap<u64, ScoreNetworkConf
         if config.chain_id == 0
             || config.name.trim().is_empty()
             || config.rpc_url.trim().is_empty()
+            || config
+                .fallback_rpc_url
+                .as_deref()
+                .is_some_and(|url| url.trim().is_empty())
             || Address::from_str(&config.registry).is_err()
         {
             return Err("USD8_SCORE_NETWORKS_JSON contains an invalid network profile".into());
@@ -215,18 +232,27 @@ fn configured_networks(
             name: "Sepolia".to_owned(),
             registry: registry.to_owned(),
             rpc_url: rpc_url.to_owned(),
+            fallback_rpc_url: None,
         },
     )]))
 }
 
+/// The primary RPC never carries a key. The fallback gets the dRPC key (if any);
+/// `HttpRpc::new` refuses to send that key to anything but a trusted dRPC host.
 fn runtime_networks_from_configs(
     configs: BTreeMap<u64, ScoreNetworkConfig>,
+    fallback_drpc_key: Option<&str>,
 ) -> Result<BTreeMap<u64, RuntimeNetwork>, Error> {
     configs
         .into_values()
         .map(|config| {
             let registry = Address::from_str(&config.registry)
                 .map_err(|()| "USD8_SCORE_NETWORKS_JSON has an invalid Registry address")?;
+            let fallback_rpc = config
+                .fallback_rpc_url
+                .as_deref()
+                .map(|url| HttpRpc::new(url, fallback_drpc_key, 10_000))
+                .transpose()?;
             Ok((
                 config.chain_id,
                 RuntimeNetwork {
@@ -236,21 +262,51 @@ fn runtime_networks_from_configs(
                     },
                     registry,
                     rpc: HttpRpc::new(&config.rpc_url, None, 10_000)?,
+                    fallback_rpc,
                 },
             ))
         })
         .collect()
 }
 
-fn runtime_networks() -> Result<BTreeMap<u64, RuntimeNetwork>, Error> {
+/// Optional dRPC key for fallback RPCs, read once from an SSM SecureString.
+/// The value is never logged; read failures map to a fixed, key-free message.
+async fn fallback_drpc_key(sdk: &aws_types::SdkConfig) -> Result<Option<String>, Error> {
+    let Some(name) = env::var("USD8_SCORE_FALLBACK_DRPC_KEY_PARAMETER")
+        .ok()
+        .filter(|name| !name.is_empty())
+    else {
+        return Ok(None);
+    };
+    let output = aws_sdk_ssm::Client::new(sdk)
+        .get_parameter()
+        .name(name)
+        .with_decryption(true)
+        .send()
+        .await
+        .map_err(|_| "failed to read USD8_SCORE_FALLBACK_DRPC_KEY_PARAMETER")?;
+    let key = output
+        .parameter()
+        .and_then(|parameter| parameter.value())
+        .filter(|key| !key.is_empty())
+        .ok_or("USD8_SCORE_FALLBACK_DRPC_KEY_PARAMETER is empty")?;
+    Ok(Some(key.to_owned()))
+}
+
+fn runtime_networks(
+    fallback_drpc_key: Option<&str>,
+) -> Result<BTreeMap<u64, RuntimeNetwork>, Error> {
     let network_json = env::var("USD8_SCORE_NETWORKS_JSON").ok();
     let legacy_registry = env::var("USD8_REGISTRY").ok();
     let legacy_rpc_url = env::var("USD8_SCORE_RPC_URL").ok();
-    runtime_networks_from_configs(configured_networks(
-        network_json.as_deref(),
-        legacy_registry.as_deref(),
-        legacy_rpc_url.as_deref(),
-    )?)
+    runtime_networks_from_configs(
+        configured_networks(
+            network_json.as_deref(),
+            legacy_registry.as_deref(),
+            legacy_rpc_url.as_deref(),
+        )?,
+        fallback_drpc_key,
+    )
 }
 
 enum ScoreRequest {
@@ -688,6 +744,69 @@ fn deferred_score(
     Err("score work deferred; retry later".into())
 }
 
+/// All chain reads for one score update, against a single RPC. `Ok(None)` means the
+/// finalized head has not reached the current UTC day yet (serve the stored snapshot).
+async fn compute_with_rpc(
+    rpc: &HttpRpc,
+    network: &RuntimeNetwork,
+    account: Address,
+    epoch: u64,
+    force_refresh: bool,
+    stored: Option<&StoredCheckpoint>,
+) -> Result<Option<(CachedInsuranceScoreSnapshot, UserCheckpoint)>, Error> {
+    let finalized = finalized_block(rpc).await?;
+    if completed_utc_epoch(finalized.timestamp) != Some(epoch) {
+        return Ok(None);
+    }
+    let reference = if force_refresh {
+        finalized.clone()
+    } else {
+        let reference_number =
+            block_at_or_before_timestamp(rpc, epoch.saturating_sub(1), finalized.number).await?;
+        if registry_existed_at(rpc, network.registry, reference_number).await? {
+            block_by_number(rpc, reference_number).await?
+        } else {
+            // Deployment day: the Registry did not exist when the previous UTC day ended, so
+            // there is no daily anchor yet. Score at the finalized block until one exists.
+            finalized.clone()
+        }
+    };
+    let previous = stored.map(|value| value.checkpoint.clone());
+    let computed = compute_incremental_score_at(
+        rpc,
+        &network.score,
+        network.registry,
+        account,
+        reference.clone(),
+        previous,
+    )
+    .await;
+    match computed {
+        Ok(value) => Ok(Some(value)),
+        Err(error)
+            if stored.is_some()
+                && (stale_checkpoint(&error) || unavailable_checkpoint_history(&error)) =>
+        {
+            eprintln!(
+                "discarding unavailable score checkpoint for chain {} account {account}: {error}",
+                network.score.chain_id,
+            );
+            Ok(Some(
+                compute_incremental_score_at(
+                    rpc,
+                    &network.score,
+                    network.registry,
+                    account,
+                    reference,
+                    None,
+                )
+                .await?,
+            ))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 async fn calculate(
     app: &App,
     network: &RuntimeNetwork,
@@ -751,56 +870,55 @@ async fn calculate_inner(
         return deferred_score(stored.as_ref(), "work-throttled");
     }
     // All historical RPC, including reference lookup and fallback replay, is after admission.
-    let finalized = finalized_block(&network.rpc).await?;
-    if completed_utc_epoch(finalized.timestamp) != Some(epoch) {
-        return deferred_score(stored.as_ref(), "updating");
-    }
-    let reference = if force_refresh {
-        finalized.clone()
-    } else {
-        let reference_number =
-            block_at_or_before_timestamp(&network.rpc, epoch.saturating_sub(1), finalized.number)
-                .await?;
-        if registry_existed_at(&network.rpc, network.registry, reference_number).await? {
-            block_by_number(&network.rpc, reference_number).await?
-        } else {
-            // Deployment day: the Registry did not exist when the previous UTC day ended, so
-            // there is no daily anchor yet. Score at the finalized block until one exists.
-            finalized.clone()
-        }
-    };
-    let previous = stored.as_ref().map(|value| value.checkpoint.clone());
-    let computed = compute_incremental_score_at(
-        &network.rpc,
-        &network.score,
-        network.registry,
-        account,
-        reference.clone(),
-        previous,
+    // Free primary first; the paid fallback only runs if the primary errors or stalls.
+    // The primary's share never exceeds the overall calculation deadline.
+    let primary_ms = app
+        .work_policy
+        .primary_rpc_timeout_ms
+        .min(app.work_policy.calculation_timeout_ms);
+    let primary = tokio::time::timeout(
+        std::time::Duration::from_millis(primary_ms),
+        compute_with_rpc(
+            &network.rpc,
+            network,
+            account,
+            epoch,
+            force_refresh,
+            stored.as_ref(),
+        ),
     )
-    .await;
-    let (snapshot, checkpoint) = match computed {
-        Ok(value) => value,
-        Err(error)
-            if stored.is_some()
-                && (stale_checkpoint(&error) || unavailable_checkpoint_history(&error)) =>
-        {
+    .await
+    .unwrap_or_else(|_| Err("primary RPC deadline exceeded".into()));
+    let (outcome, source) = match (primary, network.fallback_rpc.as_ref()) {
+        (Ok(outcome), _) => (outcome, "primary"),
+        (Err(primary_error), Some(fallback)) => {
             eprintln!(
-                "discarding unavailable score checkpoint for chain {} account {account}: {error}",
+                "score rpc fallback for chain {} account {account}: primary failed: {primary_error}",
                 network.score.chain_id,
             );
-            compute_incremental_score_at(
-                &network.rpc,
-                &network.score,
-                network.registry,
-                account,
-                reference,
-                None,
+            (
+                compute_with_rpc(
+                    fallback,
+                    network,
+                    account,
+                    epoch,
+                    force_refresh,
+                    stored.as_ref(),
+                )
+                .await?,
+                "fallback",
             )
-            .await?
         }
-        Err(error) => return Err(error.into()),
+        (Err(primary_error), None) => return Err(primary_error),
     };
+    let Some((snapshot, checkpoint)) = outcome else {
+        return deferred_score(stored.as_ref(), "updating");
+    };
+    // One line per computed score so provider usage and cost can be tracked from logs.
+    eprintln!(
+        "score computed via {source} rpc for chain {} account {account}: logRequests={}",
+        network.score.chain_id, snapshot.log_requests,
+    );
     let cursor_block = snapshot.reference_block.parse::<u64>()?;
     let value = serde_json::to_value(&snapshot)?;
     if app
@@ -966,7 +1084,7 @@ async fn main() -> Result<(), Error> {
         work_policy: WorkPolicy::from_json(
             env::var("USD8_SCORE_WORK_POLICY_JSON").ok().as_deref(),
         )?,
-        networks: runtime_networks()?,
+        networks: runtime_networks(fallback_drpc_key(&sdk).await?.as_deref())?,
         allowed_origin: required("USD8_ALLOWED_ORIGIN")?,
     });
     lambda_http::run(service_fn(move |request| handle(app.clone(), request))).await
@@ -1042,8 +1160,11 @@ mod tests {
     #[test]
     fn legacy_routes_serve_the_single_network_or_sepolia_when_several_are_configured() {
         let networks = |json: &str| {
-            super::runtime_networks_from_configs(super::network_configs_from_json(json).unwrap())
-                .unwrap()
+            super::runtime_networks_from_configs(
+                super::network_configs_from_json(json).unwrap(),
+                None,
+            )
+            .unwrap()
         };
         let sepolia = r#"{"chainId":11155111,"name":"Sepolia","registry":"0x9BfF24a44Bb20F8D1f1dE86EcA56295c5Bb46430","rpcUrl":"https://rpc.sepolia.ethpandaops.io"}"#;
         let mainnet = r#"{"chainId":1,"name":"Ethereum","registry":"0x9BfF24a44Bb20F8D1f1dE86EcA56295c5Bb46430","rpcUrl":"https://eth.drpc.org"}"#;
@@ -1063,6 +1184,68 @@ mod tests {
         assert_eq!(
             super::legacy_chain_id(&networks(&format!("[{mainnet},{other}]"))),
             None
+        );
+    }
+
+    #[test]
+    fn fallback_rpc_is_optional_keyed_only_for_drpc_and_rejects_blank_urls() {
+        let registry = "0x9BfF24a44Bb20F8D1f1dE86EcA56295c5Bb46430";
+        let profile = |fallback: &str| {
+            format!(
+                r#"[{{"chainId":1,"name":"Ethereum","registry":"{registry}","rpcUrl":"https://mainnet.gateway.tenderly.co"{fallback}}}]"#
+            )
+        };
+        // Omitted: primary only.
+        let plain = super::runtime_networks_from_configs(
+            super::network_configs_from_json(&profile("")).unwrap(),
+            Some("test-key"),
+        )
+        .unwrap();
+        assert!(plain[&1].fallback_rpc.is_none());
+        // dRPC fallback with a key.
+        let keyed = super::runtime_networks_from_configs(
+            super::network_configs_from_json(&profile(
+                r#","fallbackRpcUrl":"https://lb.drpc.org/ogrpc?network=ethereum""#,
+            ))
+            .unwrap(),
+            Some("test-key"),
+        )
+        .unwrap();
+        assert!(keyed[&1].fallback_rpc.is_some());
+        // The key is never sent to a non-dRPC fallback.
+        assert!(
+            super::runtime_networks_from_configs(
+                super::network_configs_from_json(&profile(
+                    r#","fallbackRpcUrl":"https://example.invalid""#,
+                ))
+                .unwrap(),
+                Some("test-key"),
+            )
+            .is_err()
+        );
+        // Blank fallback URL is a misconfiguration.
+        assert!(network_configs_from_json(&profile(r#","fallbackRpcUrl":" ""#)).is_err());
+    }
+
+    #[test]
+    fn work_policy_defaults_the_primary_rpc_share_and_bounds_it() {
+        let base = r#""calculationTimeoutMs":20000,"leaseSeconds":30,"failureCooldownSeconds":30,"budgetWindowSeconds":60,"budgetMaxAttempts":10"#;
+        let legacy = super::WorkPolicy::from_json(Some(&format!("{{{base}}}"))).unwrap();
+        assert_eq!(legacy.primary_rpc_timeout_ms, 8_000);
+        assert_eq!(super::WorkPolicy::default().primary_rpc_timeout_ms, 8_000);
+        let custom =
+            super::WorkPolicy::from_json(Some(&format!("{{{base},\"primaryRpcTimeoutMs\":5000}}")))
+                .unwrap();
+        assert_eq!(custom.primary_rpc_timeout_ms, 5_000);
+        assert!(
+            super::WorkPolicy::from_json(Some(&format!(
+                "{{{base},\"primaryRpcTimeoutMs\":30000}}"
+            )))
+            .is_err()
+        );
+        assert!(
+            super::WorkPolicy::from_json(Some(&format!("{{{base},\"primaryRpcTimeoutMs\":0}}")))
+                .is_err()
         );
     }
 

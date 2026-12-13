@@ -317,6 +317,7 @@ fn fixture() -> (
         },
         registry,
         rpc: HttpRpc::new("http://127.0.0.1:1", None, 100).unwrap(),
+        fallback_rpc: None,
     };
     let checkpoint = UserCheckpoint {
         schema_version: 4,
