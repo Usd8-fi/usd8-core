@@ -48,6 +48,12 @@ its `grossEarnedScore`, and its `grossScorePerSecond`; token earned scores inclu
 negligible integer-rounding remainder so they sum exactly to the account-wide total. Spent and
 Available Score remain account-wide.
 
+## Cover pool history
+
+`GET /pools/{chainId}` returns every Registry cover pool's reward history for the 30 days up to the last block before the current UTC midnight: the pool's `totalAssets`, `totalSupply`, own share balance (`escrowShares`), `rewardRate` and `periodFinish` at the window start, plus each later `Deposit`, `RedeemRequested`, `ExitEpochSettled`, `ClaimPaid` and `RewardNotified` event with its block timestamp. The site replays this with its own APY math, so the figure changes once per UTC day.
+
+The first request of a UTC day computes it (keyless `rpcUrl` first for `primaryRpcTimeoutMs`, then the paid `fallbackRpcUrl`), under a DynamoDB lease and the shared work budget, and stores one row `pool-history#{chainId}#{registry}` (TTL a week after the last write). Every later request that day is one strongly consistent read, cached by HTTP until the next UTC midnight. A request that loses the lease, or a failed computation, is served the last stored copy with `max-age=0`; with no copy at all it returns `503 POOL_HISTORY_UNAVAILABLE`. Display only: claims and settlement never read it. It needs API Gateway route `GET /pools/{chainId}` with a matching Lambda invoke permission; DynamoDB access is the same as the score rows.
+
 ## Stored score list
 
 `GET /scores` (single configured network) or `GET /scores/{chainId}` returns every saved

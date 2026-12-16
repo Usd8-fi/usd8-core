@@ -1,3 +1,5 @@
+pub mod pool_history;
+
 use num_bigint::BigUint;
 use num_traits::Zero;
 use serde::{Deserialize, Serialize};

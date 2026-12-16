@@ -7,6 +7,7 @@ use std::env;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use usd8_score_api::pool_history::{POOL_HISTORY_VERSION, PoolHistorySnapshot, pool_histories_at};
 use usd8_score_api::{
     CachedInsuranceScoreSnapshot, IncrementalScoreError, ScoreNetwork, UserCheckpoint,
     compute_incremental_score_at,
@@ -26,6 +27,12 @@ const MAX_SCORE_LIST_PAGES: usize = 200;
 const DAILY_EPOCH_SECONDS: u64 = 24 * 60 * 60;
 const REFRESH_COOLDOWN_SECONDS: u64 = 5 * 60;
 const LEGACY_SEPOLIA_CHAIN_ID: u64 = 11_155_111;
+// The pool-history row is a cache: the table TTL may drop it a week after its last write.
+const POOL_HISTORY_ROW_TTL_SECONDS: u64 = 7 * DAILY_EPOCH_SECONDS;
+const MAX_POOL_HISTORY_BYTES: usize = 256 * 1024;
+// While the finalized head has not reached the new UTC day, yesterday's history is
+// served briefly and re-checked instead of being cached until the next midnight.
+const POOL_HISTORY_CATCH_UP_MAX_AGE: u64 = 300;
 const DEFAULT_SEPOLIA_SCORE_RPC_URL: &str = "https://rpc.sepolia.ethpandaops.io";
 
 fn completed_utc_epoch(finalized_timestamp: u64) -> Option<u64> {
@@ -352,6 +359,23 @@ fn score_list_request_from_path(path: &str) -> Option<Result<ScoreListRequest, (
         Ok(chain_id) if chain_id != 0 => Ok(ScoreListRequest::Explicit { chain_id }),
         _ => Err(()),
     })
+}
+
+/// `GET /pools/{chainId}`: the daily cover-pool reward history behind the site's APY.
+fn pool_history_request_from_path(path: &str) -> Option<Result<u64, ()>> {
+    let rest = path.strip_prefix("/pools/")?;
+    let chain = rest.strip_suffix('/').unwrap_or(rest);
+    if chain.contains('/') {
+        return None;
+    }
+    Some(match chain.parse::<u64>() {
+        Ok(chain_id) if chain_id != 0 => Ok(chain_id),
+        _ => Err(()),
+    })
+}
+
+fn pool_history_key(chain_id: u64, registry: Address) -> String {
+    format!("pool-history#{chain_id}#{registry}")
 }
 
 /// One stored account row, as last saved. Never recalculated by the list route.
@@ -681,6 +705,212 @@ impl App {
     }
 }
 
+impl App {
+    async fn load_pool_history(&self, key: &str) -> Result<Option<PoolHistorySnapshot>, Error> {
+        let output = self
+            .dynamodb
+            .get_item()
+            .table_name(&self.table)
+            .key("pk", AttributeValue::S(key.to_owned()))
+            .consistent_read(true)
+            .send()
+            .await?;
+        let Some(payload) = output
+            .item
+            .as_ref()
+            .and_then(|item| item.get("payload"))
+            .and_then(|value| value.as_s().ok())
+        else {
+            return Ok(None);
+        };
+        if payload.len() > MAX_POOL_HISTORY_BYTES {
+            return Err("pool history payload exceeds size limit".into());
+        }
+        // A row from an older response shape is a miss, not an error.
+        Ok(serde_json::from_str::<PoolHistorySnapshot>(payload)
+            .ok()
+            .filter(|snapshot| snapshot.version == POOL_HISTORY_VERSION))
+    }
+
+    /// One computation at a time per chain; losers serve the stored copy.
+    async fn acquire_pool_history_lease(&self, key: &str, now: u64) -> Result<bool, Error> {
+        let request = self
+            .dynamodb
+            .update_item()
+            .table_name(&self.table)
+            .key("pk", AttributeValue::S(key.to_owned()))
+            .update_expression("SET leaseUntil = :until, expiresAt = :ttl")
+            .condition_expression("attribute_not_exists(leaseUntil) OR leaseUntil <= :now")
+            .expression_attribute_values(
+                ":until",
+                AttributeValue::N((now + self.work_policy.lease_seconds).to_string()),
+            )
+            .expression_attribute_values(
+                ":ttl",
+                AttributeValue::N((now + POOL_HISTORY_ROW_TTL_SECONDS).to_string()),
+            )
+            .expression_attribute_values(":now", AttributeValue::N(now.to_string()));
+        match request.send().await {
+            Ok(_) => Ok(true),
+            Err(error)
+                if error
+                    .as_service_error()
+                    .is_some_and(|e| e.is_conditional_check_failed_exception()) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn save_pool_history(
+        &self,
+        key: &str,
+        snapshot: &PoolHistorySnapshot,
+    ) -> Result<(), Error> {
+        let payload = serde_json::to_string(snapshot)?;
+        if payload.len() > MAX_POOL_HISTORY_BYTES {
+            return Err("pool history payload exceeds size limit".into());
+        }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        self.dynamodb
+            .update_item()
+            .table_name(&self.table)
+            .key("pk", AttributeValue::S(key.to_owned()))
+            .update_expression(
+                "SET payload = :payload, snapshotEpoch = :epoch, leaseUntil = :zero, expiresAt = :ttl",
+            )
+            .expression_attribute_values(":payload", AttributeValue::S(payload))
+            .expression_attribute_values(":epoch", AttributeValue::N(snapshot.epoch.clone()))
+            .expression_attribute_values(":zero", AttributeValue::N("0".into()))
+            .expression_attribute_values(
+                ":ttl",
+                AttributeValue::N((now + POOL_HISTORY_ROW_TTL_SECONDS).to_string()),
+            )
+            .send()
+            .await?;
+        Ok(())
+    }
+}
+
+/// The pool history as of the last block of the previous UTC day, or of the day before
+/// while the finalized head has not reached today yet.
+async fn compute_pool_history_with_rpc(
+    rpc: &HttpRpc,
+    network: &RuntimeNetwork,
+    epoch: u64,
+) -> Result<PoolHistorySnapshot, Error> {
+    let finalized = finalized_block(rpc).await?;
+    let target_epoch = if finalized.timestamp >= epoch {
+        epoch
+    } else {
+        epoch.saturating_sub(DAILY_EPOCH_SECONDS)
+    };
+    let reference_number =
+        block_at_or_before_timestamp(rpc, target_epoch.saturating_sub(1), finalized.number).await?;
+    let reference = block_by_number(rpc, reference_number).await?;
+    Ok(pool_histories_at(
+        rpc,
+        network.score.chain_id,
+        network.registry,
+        &reference,
+        target_epoch,
+    )
+    .await?)
+}
+
+fn pool_history_max_age(snapshot: &PoolHistorySnapshot, epoch: u64, now: u64) -> u64 {
+    if snapshot.epoch == epoch.to_string() {
+        daily_cache_max_age(epoch, now)
+    } else {
+        POOL_HISTORY_CATCH_UP_MAX_AGE
+    }
+}
+
+fn served(mut snapshot: PoolHistorySnapshot, status: &str) -> PoolHistorySnapshot {
+    snapshot.cache_status = status.to_owned();
+    snapshot.log_requests = "0".to_owned();
+    snapshot
+}
+
+/// Daily: the first request of a UTC day computes (free RPC first, paid fallback after);
+/// every later request that day is one DynamoDB read. Failures serve the last good copy.
+async fn pool_history(
+    app: &App,
+    network: &RuntimeNetwork,
+) -> Result<(PoolHistorySnapshot, u64), Error> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let epoch = completed_utc_epoch(now).ok_or("clock predates first UTC day")?;
+    let key = pool_history_key(network.score.chain_id, network.registry);
+    let stored = app.load_pool_history(&key).await?;
+    if let Some(snapshot) = stored.clone().filter(|s| s.epoch == epoch.to_string()) {
+        return Ok((
+            served(snapshot, "daily-hit"),
+            daily_cache_max_age(epoch, now),
+        ));
+    }
+    let stale = |status: &str| -> Result<(PoolHistorySnapshot, u64), Error> {
+        stored
+            .clone()
+            .map(|snapshot| (served(snapshot, status), 0))
+            .ok_or_else(|| "pool history unavailable; retry later".into())
+    };
+    if !app.acquire_pool_history_lease(&key, now).await? {
+        return stale("updating");
+    }
+    if !app.reserve_budget(now).await? {
+        return stale("work-throttled");
+    }
+    let computed = tokio::time::timeout(
+        std::time::Duration::from_millis(app.work_policy.calculation_timeout_ms),
+        async {
+            let primary_ms = app
+                .work_policy
+                .primary_rpc_timeout_ms
+                .min(app.work_policy.calculation_timeout_ms);
+            let primary = tokio::time::timeout(
+                std::time::Duration::from_millis(primary_ms),
+                compute_pool_history_with_rpc(&network.rpc, network, epoch),
+            )
+            .await
+            .unwrap_or_else(|_| Err("primary RPC deadline exceeded".into()));
+            match (primary, network.fallback_rpc.as_ref()) {
+                (Ok(snapshot), _) => Ok((snapshot, "primary")),
+                (Err(primary_error), Some(fallback)) => {
+                    eprintln!(
+                        "pool history rpc fallback for chain {}: primary failed: {primary_error}",
+                        network.score.chain_id,
+                    );
+                    compute_pool_history_with_rpc(fallback, network, epoch)
+                        .await
+                        .map(|snapshot| (snapshot, "fallback"))
+                }
+                (Err(primary_error), None) => Err(primary_error),
+            }
+        },
+    )
+    .await
+    .unwrap_or_else(|_| Err("pool history deadline exceeded".into()));
+    match computed {
+        Ok((snapshot, source)) => {
+            eprintln!(
+                "pool history computed via {source} rpc for chain {}: epoch={} logRequests={}",
+                network.score.chain_id, snapshot.epoch, snapshot.log_requests,
+            );
+            app.save_pool_history(&key, &snapshot).await?;
+            let max_age = pool_history_max_age(&snapshot, epoch, now);
+            Ok((snapshot, max_age))
+        }
+        Err(error) => {
+            eprintln!(
+                "pool history failed for chain {}: {error}",
+                network.score.chain_id
+            );
+            stale("stale")
+        }
+    }
+}
+
 fn response(
     status: u16,
     value: &impl serde::Serialize,
@@ -955,6 +1185,36 @@ async fn handle(app: Arc<App>, request: Request) -> Result<Response<Body>, Error
             None,
         );
     }
+    if let Some(pool_request) = pool_history_request_from_path(request.uri().path()) {
+        let Ok(chain_id) = pool_request else {
+            return response(
+                400,
+                &serde_json::json!({ "error": "INVALID_REQUEST" }),
+                &app.allowed_origin,
+                None,
+            );
+        };
+        let Some(network) = app.networks.get(&chain_id) else {
+            return response(
+                404,
+                &serde_json::json!({ "error": "UNSUPPORTED_CHAIN" }),
+                &app.allowed_origin,
+                None,
+            );
+        };
+        return match pool_history(&app, network).await {
+            Ok((snapshot, max_age)) => response(200, &snapshot, &app.allowed_origin, Some(max_age)),
+            Err(error) => {
+                eprintln!("pool history unavailable for chain {chain_id}: {error}");
+                response(
+                    503,
+                    &serde_json::json!({ "error": "POOL_HISTORY_UNAVAILABLE" }),
+                    &app.allowed_origin,
+                    None,
+                )
+            }
+        };
+    }
     if let Some(list_request) = score_list_request_from_path(request.uri().path()) {
         let chain_id = match list_request {
             Ok(ScoreListRequest::Explicit { chain_id }) => chain_id,
@@ -1106,6 +1366,69 @@ mod tests {
     use usd8_settlement::Address;
     use usd8_settlement::chain::ChainError;
     use usd8_settlement::rpc::RpcError;
+
+    #[test]
+    fn pool_history_route_accepts_an_explicit_chain_only() {
+        assert_eq!(
+            super::pool_history_request_from_path("/pools/1"),
+            Some(Ok(1))
+        );
+        assert_eq!(
+            super::pool_history_request_from_path("/pools/1/"),
+            Some(Ok(1))
+        );
+        assert_eq!(
+            super::pool_history_request_from_path("/pools/0"),
+            Some(Err(()))
+        );
+        assert_eq!(
+            super::pool_history_request_from_path("/pools/abc"),
+            Some(Err(()))
+        );
+        assert_eq!(
+            super::pool_history_request_from_path("/pools/"),
+            Some(Err(()))
+        );
+        assert_eq!(
+            super::pool_history_request_from_path("/pools/1/extra"),
+            None
+        );
+        assert_eq!(super::pool_history_request_from_path("/pools"), None);
+        assert_eq!(super::pool_history_request_from_path("/scores/1"), None);
+    }
+
+    #[test]
+    fn pool_history_rows_never_match_the_score_list_prefix() {
+        let registry = Address::from_str("0x9bff24a44bb20f8d1f1de86eca56295c5bb46430").unwrap();
+        let key = super::pool_history_key(1, registry);
+        assert!(!key.starts_with(&format!("1#{registry}#")));
+        assert_eq!(key, format!("pool-history#1#{registry}"));
+    }
+
+    #[test]
+    fn pool_history_caches_until_midnight_only_for_today() {
+        let epoch = 20 * DAILY_EPOCH_SECONDS;
+        let snapshot = |day: u64| usd8_score_api::pool_history::PoolHistorySnapshot {
+            version: usd8_score_api::pool_history::POOL_HISTORY_VERSION,
+            chain_id: "1".into(),
+            registry: "0x0".into(),
+            epoch: day.to_string(),
+            reference_block: "1".into(),
+            reference_timestamp: "1".into(),
+            window_seconds: "1".into(),
+            pools: vec![],
+            log_requests: "0".into(),
+            cache_status: "computed".into(),
+        };
+        assert_eq!(
+            super::pool_history_max_age(&snapshot(epoch), epoch, epoch + 600),
+            DAILY_EPOCH_SECONDS - 600
+        );
+        assert_eq!(
+            super::pool_history_max_age(&snapshot(epoch - DAILY_EPOCH_SECONDS), epoch, epoch + 600),
+            super::POOL_HISTORY_CATCH_UP_MAX_AGE
+        );
+    }
 
     #[test]
     fn score_list_route_accepts_bare_and_explicit_chain_paths_only() {

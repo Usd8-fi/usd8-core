@@ -22,6 +22,9 @@ path = "src/bin/lambda.rs"
 required-features = ["lambda"]
 
 [dependencies]
+alloy-primitives = "=1.7.2"
+alloy-sol-types = "=1.7.2"
+hex = "=0.4.3"
 aws-config = { version = "=1.10.0", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
 aws-sdk-dynamodb = { version = "=1.119.0", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
 aws-sdk-ssm = { version = "=1.117.0", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
@@ -39,10 +42,7 @@ usd8-score-core = { path = "../score-core" }
 usd8-settlement = { path = ".." }
 
 [dev-dependencies]
-alloy-primitives = "=1.7.2"
-alloy-sol-types = "=1.7.2"
 async-trait = "=0.1.89"
-hex = "=0.4.3"
 
 [profile.release]
 lto = "thin"
