@@ -39,3 +39,21 @@ Treasury reserve accounting directly reads every approved strategy's `totalAsset
 - Force-removing a funded strategy excludes its assets from reserve accounting and may orphan recoverable funds, making USD8 appear undercollateralized.
 
 **Accepted trade-off:** uncertain reserves stop the system rather than being guessed; emergency recovery may recognize a strategy as lost.
+
+### 4. Incident opening uses each token's official conversion rate
+
+Whether an incident can open is measured from the insured token's official conversion rate, as reported by its own team. The positions behind these tokens change all the time, so USD8 cannot reliably track and value them independently.
+
+**Accepted trade-off:** a loss that the official rate does not reflect does not trigger incident opening.
+
+### 5. Payouts depend on insurance score, not claim size
+
+A claimant's share of the payout budget depends on their insurance score. Someone with a high score is entitled to the share of protection that score gives them, even if they do not need all of it.
+
+**Accepted trade-off:** a small claim with a high score can reduce the share available to other claimants.
+
+### 6. sPENDLE price pool uses 550 observation slots
+
+The Uniswap V3 PENDLE/WETH pool used by the sPENDLE price oracle was set to 550 observation slots before listing.
+
+**Accepted trade-off:** fewer slots mean a shorter minimum price history. The risk is considered low.
