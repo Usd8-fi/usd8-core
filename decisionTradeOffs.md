@@ -50,10 +50,21 @@ Whether an incident can open is measured from the insured token's official conve
 
 A claimant's share of the payout budget depends on their insurance score. Someone with a high score is entitled to the share of protection that score gives them, even if they do not need all of it.
 
-**Accepted trade-off:** a small claim with a high score can reduce the share available to other claimants.
+The score is spent only when the claimant accepts the payout. Declining it, or never finalizing, returns the score and the escrow, and the unused share stays in the cover pools (see 1).
+
+**Accepted trade-off:** a small claim with a high score can reduce the share available to other claimants, and can do so again in a later incident if the payout was not accepted.
 
 ### 6. sPENDLE price pool uses 550 observation slots
 
 The Uniswap V3 PENDLE/WETH pool used by the sPENDLE price oracle was set to 550 observation slots before listing.
 
 **Accepted trade-off:** fewer slots mean a shorter minimum price history. The risk is considered low.
+
+### 7. sUSD8 yield can be shared by just-in-time deposits
+
+Profit forwarded to sUSD8 is released into the share price over time by Morpho's `maxRate`, about 11% APR at most. Someone who deposits after a distribution earns the same rate as existing holders while it is released.
+
+- No one can take more than that rate, and no deposit can release the profit at once.
+- A fixed release period was rejected: `receiveProfitDistribution` is open to anyone, so a zero-value call could restart the period and delay the yield.
+
+**Accepted trade-off:** new deposits dilute the yield still being released, as in most vaults that stream rewards.

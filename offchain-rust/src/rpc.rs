@@ -39,6 +39,9 @@ const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_RECEIPT_BLOCKS_PER_WINDOW: u64 = 512;
 /// Enough to isolate that many scattered blocks (17 halvings, two halves each).
 const MAX_LOG_REQUESTS_PER_WINDOW: u64 = 20_000;
+/// A provider's wording never narrows the other ranges below this, so a refusal that only
+/// looks like a width limit cannot turn the whole history into single-block requests.
+const MIN_LEARNED_WIDTH: u64 = 256;
 /// Halvings allowed when the provider does not answer. Each level already used every
 /// transport retry, so going further would only hide an outage.
 const MAX_OUTAGE_HALVINGS: u32 = 3;
@@ -1035,7 +1038,10 @@ fn refuses_block_width(error: &RpcError) -> bool {
         return false;
     };
     let message = message.to_ascii_lowercase();
-    message.contains("range") && !message.contains("result") && !message.contains("too many")
+    message.contains("range")
+        && !["result", "too many", "size"]
+            .iter()
+            .any(|dense| message.contains(dense))
 }
 
 fn sort_and_check_unique(output: &mut [RpcLog]) -> Result<(), RpcError> {
@@ -1153,7 +1159,10 @@ async fn read_window<R: Rpc + ?Sized>(
         metrics.bisections += 1;
         let middle = from + (to - from) / 2;
         if refuses_block_width(&error) {
-            width.fetch_min(middle - from + 1, Ordering::Relaxed);
+            width.fetch_min(
+                (middle - from + 1).max(MIN_LEARNED_WIDTH),
+                Ordering::Relaxed,
+            );
         }
         pending.push((middle + 1, to, outages));
         pending.push((from, middle, outages));

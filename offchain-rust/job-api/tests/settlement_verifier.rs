@@ -1102,3 +1102,51 @@ async fn accepted_root_survives_retired_signer_and_consumed_claim_state() {
         .unwrap();
     assert_eq!(verified.authorization(), Authorization::AcceptedOnchain);
 }
+
+/// A settlement signed by the backup signer carries no enclave evidence. It is served only if
+/// the chain says its signer is authorized, exactly like an enclave result.
+#[tokio::test]
+async fn backup_settlement_needs_an_authorized_signer_and_cannot_claim_enclave_evidence() {
+    use usd8_tee_job_api::backup_settlement_terminal;
+    let mut artifact = fixture();
+    let object = artifact.as_object_mut().unwrap();
+    let signature = object.remove("signature").unwrap();
+    let signer = object.remove("signer").unwrap();
+    let pack = |artifact: Value| {
+        backup_settlement_terminal(
+            artifact,
+            signer.as_str().unwrap(),
+            signature.as_str().unwrap(),
+            [9; 16],
+        )
+    };
+    let (key, terminal) = pack(artifact.clone()).unwrap();
+    assert_eq!(
+        key,
+        format!(
+            "settlements/v2/1/{}/{}/1/{}.json",
+            address(1),
+            address(2),
+            artifact["root"].as_str().unwrap()
+        )
+    );
+    assert_eq!(terminal.payload["artifact"]["backupSettlement"], true);
+    let verify = |authorized| {
+        let payload = terminal.payload.clone();
+        async move {
+            verify_result_for_promotion(&MockRpc::new(authorized), &policy(), "1", &payload).await
+        }
+    };
+    verify(true).await.unwrap();
+    assert!(verify(false).await.is_err());
+
+    for field in [
+        "nitroAttestationDocument",
+        "nitroAttestedDigest",
+        "measuredTeePcrHash",
+    ] {
+        let mut dishonest = artifact.clone();
+        dishonest[field] = json!("0x01");
+        assert!(pack(dishonest).is_err(), "{field}");
+    }
+}

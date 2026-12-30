@@ -934,6 +934,77 @@ pub enum TerminalStatus {
     Failed,
 }
 
+/// Marks a settlement computed outside the enclave and signed by the authorized backup signer.
+pub const BACKUP_SETTLEMENT_FIELD: &str = "backupSettlement";
+
+/// A backup settlement has no enclave evidence and must not pretend to. Serving it rests on
+/// the same proof as any other result: the completion verifier checks its signer on-chain.
+fn backup_settlement_digest(artifact: &serde_json::Value) -> Result<[u8; 32], ArtifactError> {
+    let claims_enclave = [
+        "nitroAttestationDocument",
+        "nitroAttestedDigest",
+        "measuredTeePcrHash",
+    ]
+    .iter()
+    .any(|field| artifact.get(field).is_some());
+    if claims_enclave || artifact.get("schemaVersion") != Some(&2.into()) {
+        return Err(ArtifactError::Invalid);
+    }
+    let digest = artifact
+        .get("settlementDigest")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|digest| digest.strip_prefix("0x"))
+        .ok_or(ArtifactError::Invalid)?;
+    let mut bytes = [0u8; 32];
+    hex::decode_to_slice(digest, &mut bytes).map_err(|_| ArtifactError::Invalid)?;
+    Ok(bytes)
+}
+
+/// Packs a backup settlement exactly as the settlement route serves it. Returns the storage
+/// key and the file. `job_nonce` only has to be unique; the rest of the ID binds the request.
+pub fn backup_settlement_terminal(
+    mut artifact: serde_json::Value,
+    signer: &str,
+    signature: &str,
+    job_nonce: [u8; 16],
+) -> Result<(String, TerminalEnvelope), ServiceError> {
+    let text = |name: &str| {
+        artifact
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .ok_or(ServiceError::InvalidStoredResult)
+    };
+    let (registry, digest) = (text("registry")?, text("settlementDigest")?);
+    let request = CanonicalRequest::Settlement(CanonicalSettlementRequest {
+        chain_id: artifact
+            .get("chainId")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or(ServiceError::InvalidStoredResult)?,
+        incident_id: text("incidentId")?,
+        registry: normalize_registry(&registry).map_err(|_| ServiceError::InvalidStoredResult)?,
+    });
+    let canonical = serde_json::to_vec(&request).map_err(|_| ServiceError::InvalidStoredResult)?;
+    let job_id = format!(
+        "{}{}",
+        hex::encode(job_nonce),
+        hex::encode(request_commitment(&canonical))
+    );
+    artifact
+        .as_object_mut()
+        .ok_or(ServiceError::InvalidStoredResult)?
+        .insert(BACKUP_SETTLEMENT_FIELD.to_owned(), true.into());
+    let terminal = TerminalEnvelope::completed(
+        &job_id,
+        serde_json::json!({
+            "artifact": artifact, "digest": digest, "signer": signer, "signature": signature,
+        }),
+    );
+    let locator = settlement_locator_from_terminal(&terminal, &registry)?
+        .ok_or(ServiceError::InvalidStoredResult)?;
+    Ok((locator.key(), terminal))
+}
+
 fn settlement_locator_from_terminal(
     terminal: &TerminalEnvelope,
     configured_registry: &str,
@@ -947,8 +1018,12 @@ fn settlement_locator_from_terminal(
     if artifact.get("root").is_none() {
         return Ok(None);
     }
-    let attested_digest = extract_attested_digest(artifact, AttestedDigestKind::Settlement)
-        .map_err(|_| ServiceError::InvalidStoredResult)?;
+    let attested_digest = if artifact.get(BACKUP_SETTLEMENT_FIELD) == Some(&true.into()) {
+        backup_settlement_digest(artifact)
+    } else {
+        extract_attested_digest(artifact, AttestedDigestKind::Settlement)
+    }
+    .map_err(|_| ServiceError::InvalidStoredResult)?;
     let payload_digest = terminal
         .payload
         .get("digest")

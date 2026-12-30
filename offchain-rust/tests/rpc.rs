@@ -625,6 +625,12 @@ async fn every_refusal_wording_narrows_to_the_stuffed_block_and_reads_its_receip
         },
         || json_error(-32_005, "query returned more than 10000 results"),
         || json_error(-32_000, "Log response size exceeded"),
+        || {
+            json_error(
+                -32_602,
+                "Log response size exceeded. Try with this block range should work: [0x1, 0x2]",
+            )
+        },
         || json_error(-32_000, "some wording nobody has seen before"),
         || RpcError::ResponseTooLarge {
             method: "eth_getLogs".to_owned(),
@@ -703,6 +709,21 @@ async fn a_provider_width_limit_is_learned_instead_of_rediscovered() {
     assert!(metrics.errors <= 5 * 4, "{} refusals", metrics.errors);
     assert!(metrics.requests <= 67 + 5 * 5, "{}", metrics.requests);
     assert!(rpc.receipts.lock().unwrap().is_empty());
+}
+
+/// Even if a stuffed block is refused with words that look like a width limit.
+#[tokio::test]
+async fn a_misread_refusal_never_reduces_the_history_to_single_block_requests() {
+    let rpc = provider(vec![log(50_000, 1)], |from, to| {
+        (from..=to)
+            .contains(&50_000)
+            .then(|| json_error(-32_000, "block range refused"))
+    });
+    let (logs, metrics) = get_logs(&rpc, &filter(), 1, 100_000, 100_000)
+        .await
+        .unwrap();
+    assert_eq!(blocks(&logs), [50_000]);
+    assert!(metrics.requests < 450, "{}", metrics.requests);
 }
 
 #[tokio::test]

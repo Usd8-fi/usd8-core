@@ -247,6 +247,11 @@ def verify_distinct_roles(aws: dict) -> None:
 PRECHECK_DRPC_KEY_PARAMETER = re.compile(r"/usd8/[a-z0-9-]+(?:/[a-z0-9-]+){1,4}")
 
 
+def valid_worker_age(value):
+    """Same bounds as `job_ttl_seconds` in job-api/src/lib.rs."""
+    return re.fullmatch(r"[1-9][0-9]{0,5}", str(value)) is not None and 8_400 <= int(value) <= 86_400
+
+
 def verify_job_environment_schema(environment: Any) -> None:
     required = {
         "USD8_REGISTRY", "USD8_DEFI_INSURANCE", "USD8_JOB_BUCKET", "USD8_TEE_AMI_ID",
@@ -273,8 +278,8 @@ def verify_job_environment_schema(environment: Any) -> None:
     bound = environment.get("USD8_EC2_RECONCILIATION_BOUND_SECONDS")
     if bound is not None and (not re.fullmatch(r"[1-9][0-9]{0,15}", bound) or int(bound) > 9007199254740991):
         fail("Lambda EC2 reconciliation bound must be a positive safe integer")
-    if "USD8_TEE_MAX_AGE_SECONDS" in environment and not re.fullmatch(r"[1-9][0-9]*", environment["USD8_TEE_MAX_AGE_SECONDS"]):
-        fail("Lambda job age environment is invalid")
+    if "USD8_TEE_MAX_AGE_SECONDS" in environment and not valid_worker_age(environment["USD8_TEE_MAX_AGE_SECONDS"]):
+        fail("Lambda job age environment is invalid or shorter than a settlement run")
     parameter = environment.get("USD8_PRECHECK_DRPC_KEY_PARAMETER")
     if parameter is not None and not PRECHECK_DRPC_KEY_PARAMETER.fullmatch(parameter):
         fail("Lambda precheck dRPC key parameter name is invalid")
@@ -1084,6 +1089,8 @@ def verify(
             fail("Lambda environment is not bound to Registry and AMI")
         if set(aws["janitorEnvironment"]) != {"USD8_TEE_MAX_AGE_SECONDS"}:
             fail("janitor environment manifest is incomplete or unknown")
+        if not valid_worker_age(aws["janitorEnvironment"]["USD8_TEE_MAX_AGE_SECONDS"]):
+            fail("janitor worker age is invalid or shorter than a settlement run")
         if aws["functionUrlAuthType"] != "AWS_IAM":
             fail("Function URL must use AWS_IAM")
         for artifact, field in (("lambda", "lambdaCodeSha256Base64"), ("janitor", "janitorCodeSha256Base64")):

@@ -171,6 +171,12 @@ class ReleaseManifestTest(unittest.TestCase):
             )
         VERIFY_MODULE.verify_environment("usd8-tee-job-api", expected, expected)
 
+    def test_worker_age_must_outlive_a_full_settlement_run(self) -> None:
+        for good in ("8400", "9000", "86400"):
+            self.assertTrue(VERIFY_MODULE.valid_worker_age(good), good)
+        for bad in ("1800", "8399", "86401", "0", "", "09000", "2h"):
+            self.assertFalse(VERIFY_MODULE.valid_worker_age(bad), bad)
+
     def test_live_verifier_exposes_explicit_rpc_url_option(self) -> None:
         result = subprocess.run(
             [sys.executable, str(VERIFY), "--help"],
