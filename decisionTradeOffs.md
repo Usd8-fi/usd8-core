@@ -68,3 +68,13 @@ Profit forwarded to sUSD8 is released into the share price over time by Morpho's
 - A fixed release period was rejected: `receiveProfitDistribution` is open to anyone, so a zero-value call could restart the period and delay the yield.
 
 **Accepted trade-off:** new deposits dilute the yield still being released, as in most vaults that stream rewards.
+
+### 8. A new token is listed only after its price adapter has 13 days of history
+
+Settlement values an insured token over the 7 days before the reference block, and the reference block can be up to 6 days old. A price adapter younger than that has no value for the earliest blocks, so an incident could open but never settle.
+
+- The enclave cannot open an incident while the adapter is younger than about 7 days. Between 7 and 13 days it can open one that may not settle.
+- The rule is therefore to list a token only once both the token and its price adapter are at least 93,600 blocks old, about 13 days. If the reference-block age or the lookback setting changes, this number changes with them.
+- Neither the contract nor the enclave enforces this. If the rule is missed, claimants get their escrow and bond back, but no payout until the incident is reopened.
+
+**Accepted trade-off:** a newly deployed adapter delays a listing by about 13 days, in exchange for not adding another check to the enclave.
