@@ -249,7 +249,7 @@ PRECHECK_DRPC_KEY_PARAMETER = re.compile(r"/usd8/[a-z0-9-]+(?:/[a-z0-9-]+){1,4}"
 
 def valid_worker_age(value):
     """Same bounds as `job_ttl_seconds` in job-api/src/lib.rs."""
-    return re.fullmatch(r"[1-9][0-9]{0,5}", str(value)) is not None and 8_400 <= int(value) <= 86_400
+    return re.fullmatch(r"[1-9][0-9]{0,5}", str(value)) is not None and 9_000 <= int(value) <= 86_400
 
 
 def verify_job_environment_schema(environment: Any) -> None:

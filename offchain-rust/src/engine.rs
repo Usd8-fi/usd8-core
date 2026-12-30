@@ -126,7 +126,7 @@ fn metrics_json(metrics: RpcMetrics) -> Value {
 fn log_metrics_json(metrics: LogMetrics) -> Value {
     json!({
         "requests": metrics.requests,
-        "bisections": metrics.bisections,
+        "splits": metrics.splits,
         "errors": metrics.errors,
         "elapsedMs": metrics.elapsed_ms,
     })
@@ -309,7 +309,7 @@ pub fn circular_pools(
 fn merge_metrics(left: LogMetrics, right: LogMetrics) -> LogMetrics {
     LogMetrics {
         requests: left.requests.saturating_add(right.requests),
-        bisections: left.bisections.saturating_add(right.bisections),
+        splits: left.splits.saturating_add(right.splits),
         errors: left.errors.saturating_add(right.errors),
         elapsed_ms: left.elapsed_ms.saturating_add(right.elapsed_ms),
     }

@@ -4,12 +4,15 @@ use crate::abi::{
 use crate::config::{BootstrapConfig, RESCAN_LOG_RANGE};
 use crate::engine::is_circular_pool;
 use crate::incident_open::MAX_INCIDENT_OPEN_SAMPLES;
-use crate::rpc::{LogFilter, LogMetrics, Rpc, RpcError, RpcLog, get_logs};
+use crate::rpc::{
+    LogFilter, LogMetrics, LogPart, MAX_BATCH_BYTES, MAX_BATCH_METHODS, MAX_CONCURRENT_REQUESTS,
+    Rpc, RpcError, RpcLog, get_logs, read_logs,
+};
 use crate::{Address, ClaimEvent, EventKind};
 use alloy_primitives::{Address as AlloyAddress, B256, Bytes, U256, address};
 use alloy_sol_types::{SolCall, SolEvent};
 use futures_util::stream::{self, StreamExt, TryStreamExt};
-use num_bigint::BigUint;
+use num_bigint::{BigInt, BigUint};
 use num_traits::ToPrimitive;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -98,12 +101,8 @@ pub enum ChainError {
         index: u64,
         message: String,
     },
-    #[error("history replay underflow for {asset} at block {block} log {index}")]
-    ReplayUnderflow {
-        asset: Address,
-        block: u64,
-        index: u64,
-    },
+    #[error("history replay underflow for {asset} at block {block}")]
+    ReplayUnderflow { asset: Address, block: u64 },
     #[error(
         "unsupported token balance semantics for {asset}: replay ended at {replayed}, balanceOf at block {block} is {actual}"
     )]
@@ -424,6 +423,8 @@ where
     })
 }
 
+/// Calls per Multicall3 request, and accounts per transfer filter.
+const ACCOUNTS_PER_READ: usize = 64;
 const MULTICALL3: AlloyAddress = address!("ca11bde05977b3631167028862be2a173976ca11");
 
 pub fn read_call<C: SolCall>(target: Address, call: C) -> IMulticall3::Call3 {
@@ -464,9 +465,58 @@ pub async fn aggregate_reads<R: Rpc + ?Sized>(
     calls: Vec<IMulticall3::Call3>,
     block: u64,
 ) -> Result<Vec<Bytes>, ChainError> {
-    const MAX_CALLS: usize = 64;
+    let mut output = Vec::with_capacity(calls.len());
+    for plan in read_plans(calls)? {
+        let data = raw_call(rpc, plan.target, &plan.data, Some(block)).await?;
+        plan.decode(data, &mut output)?;
+    }
+    Ok(output)
+}
+
+/// [`aggregate_reads`] at many blocks, several blocks per HTTP request.
+async fn aggregate_reads_at_blocks<R: Rpc + ?Sized>(
+    rpc: &R,
+    plans: &[ReadPlan],
+    blocks: &[u64],
+) -> Result<Vec<Vec<Bytes>>, ChainError> {
+    let mut output = vec![Vec::new(); blocks.len()];
+    for plan in plans {
+        let call = json!({
+            "to": plan.target.to_string(),
+            "data": format!("0x{}", hex::encode(&plan.data)),
+        });
+        let params = blocks
+            .iter()
+            .map(|block| json!([call, format!("0x{block:x}")]))
+            .collect();
+        match rpc.batch_request("eth_call", params).await {
+            Ok(answers) if answers.len() == blocks.len() => {
+                for (answer, output) in answers.into_iter().zip(&mut output) {
+                    plan.decode(decode_call_result(answer)?, output)?;
+                }
+            }
+            // One failed member fails a batch. Asked for one by one, each has its own retries.
+            _ => {
+                for (block, output) in blocks.iter().zip(&mut output) {
+                    let data = raw_call(rpc, plan.target, &plan.data, Some(*block)).await?;
+                    plan.decode(data, output)?;
+                }
+            }
+        }
+    }
+    Ok(output)
+}
+
+/// One `eth_call`: a single getter directly, or several through Multicall3.
+struct ReadPlan {
+    target: Address,
+    data: Vec<u8>,
+    calls: Vec<IMulticall3::Call3>,
+}
+
+/// Checks the whole plan before any I/O.
+fn read_plans(calls: Vec<IMulticall3::Call3>) -> Result<Vec<ReadPlan>, ChainError> {
     const MAX_INPUT_BYTES: usize = 32 * 1024;
-    // Preflight the entire plan before I/O, including the singleton path.
     if calls
         .iter()
         .any(|call| call.allowFailure || call.callData.len() < 4)
@@ -475,42 +525,53 @@ pub async fn aggregate_reads<R: Rpc + ?Sized>(
             "invalid required read plan".to_owned(),
         ));
     }
-    let mut plans = Vec::new();
-    for chunk in calls.chunks(MAX_CALLS) {
-        let call = IMulticall3::aggregate3Call {
-            calls: chunk.to_vec(),
-        };
-        let data = call.abi_encode();
-        if data.len() > MAX_INPUT_BYTES {
-            return Err(ChainError::InvalidCallResult(
-                "Multicall3 request byte cap exceeded".to_owned(),
-            ));
-        }
-        plans.push((call, data));
-    }
-    let mut output = Vec::with_capacity(calls.len());
-    for (call, encoded) in plans {
-        if call.calls.len() == 1 {
-            let input = &call.calls[0];
-            let data =
-                raw_call(rpc, from_alloy(input.target), &input.callData, Some(block)).await?;
+    calls
+        .chunks(ACCOUNTS_PER_READ)
+        .map(|chunk| {
+            let calls = chunk.to_vec();
+            // aggregate3 is payable, but this is eth_call, never a transaction.
+            let (target, data) = match chunk {
+                [single] => (single.target, single.callData.to_vec()),
+                _ => (
+                    MULTICALL3,
+                    IMulticall3::aggregate3Call {
+                        calls: calls.clone(),
+                    }
+                    .abi_encode(),
+                ),
+            };
+            if data.len() > MAX_INPUT_BYTES {
+                return Err(ChainError::InvalidCallResult(
+                    "Multicall3 request byte cap exceeded".to_owned(),
+                ));
+            }
+            Ok(ReadPlan {
+                target: from_alloy(target),
+                data,
+                calls,
+            })
+        })
+        .collect()
+}
+
+impl ReadPlan {
+    fn decode(&self, data: Vec<u8>, output: &mut Vec<Bytes>) -> Result<(), ChainError> {
+        if self.calls.len() == 1 {
             if data.is_empty() {
                 return Err(ChainError::InvalidCallResult(
                     "empty required read".to_owned(),
                 ));
             }
             output.push(data.into());
-            continue;
+            return Ok(());
         }
-        // aggregate3 is payable, but this is eth_call, never a transaction.
-        let data = raw_call(rpc, from_alloy(MULTICALL3), &encoded, Some(block)).await?;
         let results = decode_read::<IMulticall3::aggregate3Call>(&data)?;
-        if results.len() != call.calls.len() {
+        if results.len() != self.calls.len() {
             return Err(ChainError::InvalidCallResult(
                 "Multicall3 result count mismatch".to_owned(),
             ));
         }
-        for (result, input) in results.into_iter().zip(&call.calls) {
+        for (result, input) in results.into_iter().zip(&self.calls) {
             if !result.success || result.returnData.is_empty() {
                 return Err(ChainError::InvalidCallResult(format!(
                     "Multicall3 failed or empty subcall to {:#x} selector 0x{}",
@@ -520,8 +581,8 @@ pub async fn aggregate_reads<R: Rpc + ?Sized>(
             }
             output.push(result.returnData);
         }
+        Ok(())
     }
-    Ok(output)
 }
 
 pub async fn defi_insurance_at<R: Rpc + ?Sized>(
@@ -768,64 +829,8 @@ pub async fn balances_at<R: Rpc + ?Sized>(
     accounts: &BTreeSet<Address>,
     block_number: u64,
 ) -> Result<BTreeMap<Address, BigUint>, ChainError> {
-    let calls = accounts
-        .iter()
-        .map(|account| {
-            read_call(
-                token,
-                IERC20::balanceOfCall {
-                    account: to_alloy(*account),
-                },
-            )
-        })
-        .collect();
-    let reads = aggregate_reads(rpc, calls, block_number).await?;
-    accounts
-        .iter()
-        .copied()
-        .zip(reads)
-        .map(|(account, data)| {
-            Ok((
-                account,
-                u256_to_big(decode_read::<IERC20::balanceOfCall>(&data)?),
-            ))
-        })
-        .collect()
-}
-
-/// ERC-1155 `balanceOf` for every account at one block, in Multicall3 batches.
-pub async fn erc1155_balances_at<R: Rpc + ?Sized>(
-    rpc: &R,
-    collection: Address,
-    accounts: &BTreeSet<Address>,
-    id: &BigUint,
-    block_number: u64,
-) -> Result<BTreeMap<Address, BigUint>, ChainError> {
-    let id = big_to_u256(id, "ERC1155 id")?;
-    let calls = accounts
-        .iter()
-        .map(|account| {
-            read_call(
-                collection,
-                IERC1155::balanceOfCall {
-                    account: to_alloy(*account),
-                    id,
-                },
-            )
-        })
-        .collect();
-    let reads = aggregate_reads(rpc, calls, block_number).await?;
-    accounts
-        .iter()
-        .copied()
-        .zip(reads)
-        .map(|(account, data)| {
-            Ok((
-                account,
-                u256_to_big(decode_read::<IERC1155::balanceOfCall>(&data)?),
-            ))
-        })
-        .collect()
+    let asset = Asset::Erc20(token);
+    asset.balances_at(rpc, accounts, block_number).await
 }
 
 pub async fn spent_score_at<R: Rpc + ?Sized>(
@@ -1569,7 +1574,7 @@ fn decode_event<E: SolEvent>(log: &RpcLog) -> Result<E, ChainError> {
 fn merge_log_metrics(left: LogMetrics, right: LogMetrics) -> LogMetrics {
     LogMetrics {
         requests: left.requests.saturating_add(right.requests),
-        bisections: left.bisections.saturating_add(right.bisections),
+        splits: left.splits.saturating_add(right.splits),
         errors: left.errors.saturating_add(right.errors),
         elapsed_ms: left.elapsed_ms.saturating_add(right.elapsed_ms),
     }
@@ -1643,57 +1648,172 @@ pub async fn read_input_events<R: Rpc + ?Sized>(
 
 /// Account filters read together. The transport still bounds requests in flight.
 const ACCOUNT_FILTERS_AT_ONCE: usize = 8;
+/// When the provider refuses a range of this many blocks, read the balances at each of them
+/// instead of looking for the full block inside. dRPC answers about one dense log query per
+/// second but thousands of balances, and nobody can slow those down by adding logs.
+const BALANCE_READ_RANGE: u64 = 1_000;
 
-#[derive(Default)]
-struct NetDelta {
-    inflow: BigUint,
-    outflow: BigUint,
+/// What is held: an ERC-20 token, or one id of an ERC-1155 collection.
+#[derive(Clone, Copy)]
+enum Asset<'a> {
+    Erc20(Address),
+    Erc1155(Address, &'a BigUint),
 }
 
-fn add_delta(
-    deltas: &mut BTreeMap<(u64, u64), NetDelta>,
-    log: &RpcLog,
-    value: BigUint,
-    inflow: bool,
-) {
-    let delta = deltas.entry((log.block_number, log.log_index)).or_default();
-    if inflow {
-        delta.inflow += value;
-    } else {
-        delta.outflow += value;
-    }
+/// One log query over the transfers of a batch of accounts.
+struct TransferQuery {
+    filter: LogFilter,
+    batch: usize,
+    outgoing: bool,
+    incoming: bool,
 }
 
-fn apply_deltas(
-    asset: Address,
-    mut balance: BigUint,
-    deltas: BTreeMap<(u64, u64), NetDelta>,
-) -> Result<(BigUint, BigUint), ChainError> {
-    let mut minimum = balance.clone();
-    for ((block, index), delta) in deltas {
-        if delta.inflow >= delta.outflow {
-            balance += delta.inflow - delta.outflow;
-        } else {
-            let decrease = delta.outflow - delta.inflow;
-            if decrease > balance {
-                return Err(ChainError::ReplayUnderflow {
-                    asset,
-                    block,
-                    index,
-                });
-            }
-            balance -= decrease;
-            if balance < minimum {
-                minimum = balance.clone();
-            }
+impl Asset<'_> {
+    fn address(self) -> Address {
+        match self {
+            Self::Erc20(address) | Self::Erc1155(address, _) => address,
         }
     }
-    Ok((minimum, balance))
+
+    fn balance_calls(
+        self,
+        accounts: &BTreeSet<Address>,
+    ) -> Result<Vec<IMulticall3::Call3>, ChainError> {
+        accounts
+            .iter()
+            .map(|account| {
+                let account = to_alloy(*account);
+                Ok(match self {
+                    Self::Erc20(token) => read_call(token, IERC20::balanceOfCall { account }),
+                    Self::Erc1155(collection, id) => {
+                        let id = big_to_u256(id, "ERC1155 id")?;
+                        read_call(collection, IERC1155::balanceOfCall { account, id })
+                    }
+                })
+            })
+            .collect()
+    }
+
+    async fn balances_at<R: Rpc + ?Sized>(
+        self,
+        rpc: &R,
+        accounts: &BTreeSet<Address>,
+        block: u64,
+    ) -> Result<BTreeMap<Address, BigUint>, ChainError> {
+        let reads = aggregate_reads(rpc, self.balance_calls(accounts)?, block).await?;
+        let balances = accounts.iter().zip(reads).map(|(account, data)| {
+            // Both standards return one uint256.
+            let balance = decode_read::<IERC20::balanceOfCall>(&data)?;
+            Ok((*account, u256_to_big(balance)))
+        });
+        balances.collect()
+    }
+
+    /// ERC-20 transfers are filtered by account, in batches. The booster check reads every
+    /// transfer of the collection once, so its cost does not grow with the number of claims:
+    /// per-account queries let a few dozen cheap booster claims exhaust the deadline.
+    fn queries(self, batches: &[BTreeSet<Address>]) -> Vec<TransferQuery> {
+        let address = self.address().to_string();
+        match self {
+            Self::Erc20(_) => batches
+                .iter()
+                .enumerate()
+                .flat_map(|(batch, accounts)| {
+                    let transfer = topic_hash(IERC20::Transfer::SIGNATURE_HASH);
+                    let options =
+                        Value::Array(accounts.iter().copied().map(address_topic).collect());
+                    let query = |topics, outgoing| TransferQuery {
+                        filter: LogFilter {
+                            address: address.clone(),
+                            topics,
+                        },
+                        batch,
+                        outgoing,
+                        incoming: !outgoing,
+                    };
+                    [
+                        query(vec![transfer.clone(), options.clone()], true),
+                        query(vec![transfer, Value::Null, options], false),
+                    ]
+                })
+                .collect(),
+            Self::Erc1155(..) => batches
+                .iter()
+                .enumerate()
+                .map(|(batch, _)| TransferQuery {
+                    filter: LogFilter {
+                        address: address.clone(),
+                        topics: vec![Value::Array(vec![
+                            topic_hash(IERC1155::TransferSingle::SIGNATURE_HASH),
+                            topic_hash(IERC1155::TransferBatch::SIGNATURE_HASH),
+                        ])],
+                    },
+                    batch,
+                    outgoing: true,
+                    incoming: true,
+                })
+                .collect(),
+        }
+    }
+
+    fn batches(self, accounts: &BTreeSet<Address>) -> Vec<BTreeSet<Address>> {
+        let size = match self {
+            Self::Erc20(_) => ACCOUNTS_PER_READ,
+            Self::Erc1155(..) => accounts.len().max(1),
+        };
+        let accounts = accounts.iter().copied().collect::<Vec<_>>();
+        accounts
+            .chunks(size)
+            .map(|batch| batch.iter().copied().collect())
+            .collect()
+    }
+
+    fn decode(self, log: &RpcLog) -> Result<(Address, Address, BigUint), ChainError> {
+        let (from, to, value) = match self {
+            Self::Erc20(_) => {
+                let event = decode_event::<IERC20::Transfer>(log)?;
+                (event.from, event.to, u256_to_big(event.value))
+            }
+            Self::Erc1155(_, id) => {
+                let wanted = big_to_u256(id, "ERC1155 id")?;
+                let single = topic_hash(IERC1155::TransferSingle::SIGNATURE_HASH);
+                if log.topics.first().map(String::as_str) == single.as_str() {
+                    let event = decode_event::<IERC1155::TransferSingle>(log)?;
+                    let value = values_for_id(&[event.id], &[event.value], wanted)?;
+                    (event.from, event.to, value)
+                } else {
+                    let event = decode_event::<IERC1155::TransferBatch>(log)?;
+                    let value = values_for_id(&event.ids, &event.values, wanted)?;
+                    (event.from, event.to, value)
+                }
+            }
+        };
+        Ok((from_alloy(from), from_alloy(to), value))
+    }
+}
+
+/// What one block did to one balance.
+enum BlockChange {
+    /// Sum of the transfers in the logs.
+    Net(BigInt),
+    /// The balance itself, read because the provider does not serve this block's logs.
+    Balance(BigUint),
+}
+
+type AccountChanges = BTreeMap<Address, BTreeMap<u64, BlockChange>>;
+
+/// How balances moved over a range of blocks, checked against the chain at both ends.
+pub struct BalanceHistory {
+    /// Per account, the balance at the end of every block that changed it, in chain order.
+    pub balances: BTreeMap<Address, Vec<(u64, BigUint)>>,
+    /// Transfers read from logs.
+    pub transfers: usize,
+    pub metrics: LogMetrics,
 }
 
 /// Whether to repeat a read in small ranges: the replayed history disagrees with chain
 /// state, which is what logs silently dropped by the provider look like.
-pub fn should_rescan(error: &ChainError, max_range: u64) -> bool {
+fn should_rescan(error: &ChainError, max_range: u64) -> bool {
     max_range > RESCAN_LOG_RANGE
         && matches!(
             error,
@@ -1701,7 +1821,285 @@ pub fn should_rescan(error: &ChainError, max_range: u64) -> bool {
         )
 }
 
-/// Lowest balance each account held in `from_block..=to_block`.
+/// End-of-block balances of the accounts in `start`, which holds their balances at
+/// `from_block`, for every block in `from_block + 1..=to_block`.
+///
+/// Transfer logs show which blocks changed a balance. Anyone can put more logs into a block
+/// than a provider will return, so around such a block the balances themselves are read.
+/// Only end-of-block balances are used, so the result is the same either way.
+async fn balance_history<R: Rpc + ?Sized>(
+    rpc: &R,
+    asset: Asset<'_>,
+    start: &BTreeMap<Address, BigUint>,
+    from_block: u64,
+    to_block: u64,
+    max_range: u64,
+) -> Result<BalanceHistory, ChainError> {
+    let read = |range| balance_history_once(rpc, asset, start, from_block, to_block, range);
+    match read(max_range).await {
+        Err(error) if should_rescan(&error, max_range) => read(RESCAN_LOG_RANGE).await,
+        result => result,
+    }
+}
+
+async fn balance_history_once<R: Rpc + ?Sized>(
+    rpc: &R,
+    asset: Asset<'_>,
+    start: &BTreeMap<Address, BigUint>,
+    from_block: u64,
+    to_block: u64,
+    max_range: u64,
+) -> Result<BalanceHistory, ChainError> {
+    let mut history = BalanceHistory {
+        balances: BTreeMap::new(),
+        transfers: 0,
+        metrics: LogMetrics::default(),
+    };
+    if to_block <= from_block || start.is_empty() {
+        return Ok(history);
+    }
+    let accounts = start.keys().copied().collect::<BTreeSet<_>>();
+    let batches = asset.batches(&accounts);
+    let batches = batches.as_slice();
+    let mut parts = stream::iter(asset.queries(batches))
+        .map(|query| {
+            read_changes(
+                rpc,
+                asset,
+                batches,
+                query,
+                from_block + 1,
+                to_block,
+                max_range,
+            )
+        })
+        .buffer_unordered(ACCOUNT_FILTERS_AT_ONCE);
+    let mut changes = AccountChanges::new();
+    let mut unread = vec![BTreeSet::new(); batches.len()];
+    while let Some(part) = parts.try_next().await? {
+        history.transfers += part.transfers;
+        history.metrics = merge_log_metrics(history.metrics, part.metrics);
+        unread[part.batch].extend(part.unread);
+        for (account, blocks) in part.changes {
+            for (block, net) in blocks {
+                add_net(&mut changes, account, block, net);
+            }
+        }
+    }
+    for (accounts, blocks) in batches.iter().zip(unread) {
+        read_unread_blocks(rpc, asset, accounts, blocks, &mut changes).await?;
+    }
+
+    let end = asset.balances_at(rpc, &accounts, to_block).await?;
+    for (account, balance) in start {
+        let mut balance = balance.clone();
+        let mut balances = Vec::new();
+        for (block, change) in changes.remove(account).unwrap_or_default() {
+            let next = match change {
+                BlockChange::Balance(balance) => balance,
+                BlockChange::Net(net) => (BigInt::from(balance.clone()) + net).to_biguint().ok_or(
+                    ChainError::ReplayUnderflow {
+                        asset: asset.address(),
+                        block,
+                    },
+                )?,
+            };
+            if next != balance {
+                balances.push((block, next.clone()));
+                balance = next;
+            }
+        }
+        let actual = end.get(account).cloned().ok_or_else(|| {
+            ChainError::InvalidConfiguration("missing ending account balance".to_owned())
+        })?;
+        if actual != balance {
+            return Err(ChainError::BalanceReplayMismatch {
+                asset: asset.address(),
+                replayed: balance,
+                actual,
+                block: to_block,
+            });
+        }
+        history.balances.insert(*account, balances);
+    }
+    Ok(history)
+}
+
+/// Reads the balances of `accounts` at the end of every block in `blocks`, whose logs are
+/// missing or incomplete, and puts them in place of what the logs said.
+async fn read_unread_blocks<R: Rpc + ?Sized>(
+    rpc: &R,
+    asset: Asset<'_>,
+    accounts: &BTreeSet<Address>,
+    blocks: BTreeSet<u64>,
+    changes: &mut AccountChanges,
+) -> Result<(), ChainError> {
+    if blocks.is_empty() {
+        return Ok(());
+    }
+    for account in accounts {
+        if let Some(changes) = changes.get_mut(account) {
+            changes.retain(|block, _| !blocks.contains(block));
+        }
+    }
+    let plans = &read_plans(asset.balance_calls(accounts)?)?;
+    let largest = plans.iter().map(|plan| plan.data.len()).max().unwrap_or(0);
+    // Hex doubles the call data; 200 bytes cover the rest of one batch member.
+    let per_batch = (MAX_BATCH_BYTES / (2 * largest + 200)).clamp(1, MAX_BATCH_METHODS);
+    let blocks = blocks.into_iter().collect::<Vec<_>>();
+    let chunks = blocks.chunks(per_batch).map(<[u64]>::to_vec);
+    let mut reads = stream::iter(chunks.collect::<Vec<_>>())
+        .map(|blocks| async move {
+            let reads = aggregate_reads_at_blocks(rpc, plans, &blocks).await?;
+            Ok::<_, ChainError>((blocks, reads))
+        })
+        .buffered(MAX_CONCURRENT_REQUESTS);
+    // Keep only what changed since the block before: millions of equal balances would not fit
+    // in memory.
+    let mut previous = BTreeMap::<Address, (u64, BigUint)>::new();
+    while let Some((blocks, reads)) = reads.try_next().await? {
+        for (block, reads) in blocks.into_iter().zip(reads) {
+            for (account, data) in accounts.iter().zip(reads) {
+                let balance = u256_to_big(decode_read::<IERC20::balanceOfCall>(&data)?);
+                let before = previous.insert(*account, (block, balance.clone()));
+                if before.is_some_and(|(at, before)| at + 1 == block && before == balance) {
+                    continue;
+                }
+                let changes = changes.entry(*account).or_default();
+                changes.insert(block, BlockChange::Balance(balance));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn add_net(changes: &mut AccountChanges, account: Address, block: u64, value: BigInt) {
+    let changes = changes.entry(account).or_default();
+    match changes
+        .entry(block)
+        .or_insert(BlockChange::Net(BigInt::ZERO))
+    {
+        BlockChange::Net(net) => *net += value,
+        BlockChange::Balance(_) => {}
+    }
+}
+
+struct QueryChanges {
+    batch: usize,
+    changes: BTreeMap<Address, BTreeMap<u64, BigInt>>,
+    unread: Vec<u64>,
+    transfers: usize,
+    metrics: LogMetrics,
+}
+
+/// Adds up one query's transfers per block as they arrive, so memory depends on the blocks and
+/// accounts involved and not on how many transfers someone puts into them.
+async fn read_changes<R: Rpc + ?Sized>(
+    rpc: &R,
+    asset: Asset<'_>,
+    batches: &[BTreeSet<Address>],
+    query: TransferQuery,
+    from_block: u64,
+    to_block: u64,
+    max_range: u64,
+) -> Result<QueryChanges, ChainError> {
+    let accounts = &batches[query.batch];
+    let mut changes = BTreeMap::<Address, BTreeMap<u64, BigInt>>::new();
+    let mut unread = Vec::new();
+    let mut transfers = 0usize;
+    let metrics = read_logs(
+        rpc,
+        &query.filter,
+        from_block,
+        to_block,
+        max_range,
+        BALANCE_READ_RANGE,
+        |part| {
+            let logs = match part {
+                LogPart::Logs(logs) => logs,
+                LogPart::Unread(from, to, _) => {
+                    unread.extend(from..=to);
+                    return Ok(());
+                }
+            };
+            for log in &logs {
+                let (from, to, value) = asset.decode(log)?;
+                // A transfer between two tracked accounts is returned in both directions.
+                transfers += usize::from(
+                    query.outgoing || !batches.iter().any(|batch| batch.contains(&from)),
+                );
+                // Neither changes a balance, and both are cheap to send in large numbers.
+                if from == to || value == BigUint::ZERO {
+                    continue;
+                }
+                let value = BigInt::from(value);
+                let mut add = |account, value| {
+                    let blocks = changes.entry(account).or_default();
+                    *blocks.entry(log.block_number).or_default() += value;
+                };
+                if query.incoming && accounts.contains(&to) {
+                    add(to, value.clone());
+                }
+                if query.outgoing && accounts.contains(&from) {
+                    add(from, -value);
+                }
+            }
+            Ok::<_, ChainError>(())
+        },
+    )
+    .await?;
+    Ok(QueryChanges {
+        batch: query.batch,
+        changes,
+        unread,
+        transfers,
+        metrics,
+    })
+}
+
+/// End-of-block balances of an ERC-20 token. See [`BalanceHistory`].
+pub async fn erc20_balance_history<R: Rpc + ?Sized>(
+    rpc: &R,
+    token: Address,
+    start: &BTreeMap<Address, BigUint>,
+    from_block: u64,
+    to_block: u64,
+    max_range: u64,
+) -> Result<BalanceHistory, ChainError> {
+    balance_history(
+        rpc,
+        Asset::Erc20(token),
+        start,
+        from_block,
+        to_block,
+        max_range,
+    )
+    .await
+}
+
+/// Lowest balance each account held at the end of any block in `from_block..=to_block`.
+async fn minimums_over<R: Rpc + ?Sized>(
+    rpc: &R,
+    asset: Asset<'_>,
+    accounts: &BTreeSet<Address>,
+    from_block: u64,
+    to_block: u64,
+    max_range: u64,
+) -> Result<(BTreeMap<Address, BigUint>, LogMetrics), ChainError> {
+    let mut minimums = asset.balances_at(rpc, accounts, from_block).await?;
+    let history = balance_history(rpc, asset, &minimums, from_block, to_block, max_range).await?;
+    for (account, balances) in history.balances {
+        let lowest = balances.into_iter().map(|(_, balance)| balance).min();
+        if let (Some(lowest), Some(minimum)) = (lowest, minimums.get_mut(&account))
+            && lowest < *minimum
+        {
+            *minimum = lowest;
+        }
+    }
+    Ok((minimums, history.metrics))
+}
+
+/// Lowest end-of-block balance each account held in `from_block..=to_block`.
 pub async fn min_balances_over<R: Rpc + ?Sized>(
     rpc: &R,
     token: Address,
@@ -1710,109 +2108,29 @@ pub async fn min_balances_over<R: Rpc + ?Sized>(
     to_block: u64,
     max_range: u64,
 ) -> Result<(BTreeMap<Address, BigUint>, LogMetrics), ChainError> {
-    let read = |range| min_balances_once(rpc, token, accounts, from_block, to_block, range);
-    match read(max_range).await {
-        Err(error) if should_rescan(&error, max_range) => read(RESCAN_LOG_RANGE).await,
-        result => result,
-    }
+    minimums_over(
+        rpc,
+        Asset::Erc20(token),
+        accounts,
+        from_block,
+        to_block,
+        max_range,
+    )
+    .await
 }
 
-async fn min_balances_once<R: Rpc + ?Sized>(
+/// Lowest end-of-block ERC-1155 balance of `id` each account held in `from_block..=to_block`.
+pub async fn min_erc1155_balances_over<R: Rpc + ?Sized>(
     rpc: &R,
-    token: Address,
+    collection: Address,
     accounts: &BTreeSet<Address>,
+    id: &BigUint,
     from_block: u64,
     to_block: u64,
     max_range: u64,
 ) -> Result<(BTreeMap<Address, BigUint>, LogMetrics), ChainError> {
-    let starting_balances = balances_at(rpc, token, accounts, from_block).await?;
-    if to_block <= from_block {
-        return Ok((starting_balances, LogMetrics::default()));
-    }
-
-    let (transfers, metrics) =
-        erc20_transfers_for_accounts(rpc, token, accounts, from_block + 1, to_block, max_range)
-            .await?;
-    let mut deltas = AccountDeltas::new();
-    for transfer in transfers {
-        let position = (transfer.block_number, transfer.log_index);
-        add_account_deltas(
-            &mut deltas,
-            accounts,
-            position,
-            transfer.from,
-            transfer.to,
-            &transfer.value,
-        );
-    }
-    let ending_balances = balances_at(rpc, token, accounts, to_block).await?;
-    let minimums = replay_minimums(token, starting_balances, deltas, &ending_balances, to_block)?;
-    Ok((minimums, metrics))
-}
-
-type AccountDeltas = BTreeMap<Address, BTreeMap<(u64, u64), NetDelta>>;
-
-fn add_account_deltas(
-    deltas: &mut AccountDeltas,
-    accounts: &BTreeSet<Address>,
-    position: (u64, u64),
-    from: Address,
-    to: Address,
-    value: &BigUint,
-) {
-    if accounts.contains(&from) {
-        let account = deltas.entry(from).or_default();
-        account.entry(position).or_default().outflow += value;
-    }
-    if accounts.contains(&to) {
-        let account = deltas.entry(to).or_default();
-        account.entry(position).or_default().inflow += value;
-    }
-}
-
-/// Replays every account from its starting balance and requires the exact ending balance.
-fn replay_minimums(
-    asset: Address,
-    starting_balances: BTreeMap<Address, BigUint>,
-    mut deltas: AccountDeltas,
-    ending_balances: &BTreeMap<Address, BigUint>,
-    to_block: u64,
-) -> Result<BTreeMap<Address, BigUint>, ChainError> {
-    let mut minimums = BTreeMap::new();
-    for (account, starting_balance) in starting_balances {
-        let account_deltas = deltas.remove(&account).unwrap_or_default();
-        let (minimum, replayed) = apply_deltas(asset, starting_balance, account_deltas)?;
-        let actual = ending_balances.get(&account).cloned().ok_or_else(|| {
-            ChainError::InvalidConfiguration("missing ending account balance".to_owned())
-        })?;
-        if actual != replayed {
-            return Err(ChainError::BalanceReplayMismatch {
-                asset,
-                replayed,
-                actual,
-                block: to_block,
-            });
-        }
-        minimums.insert(account, minimum);
-    }
-    Ok(minimums)
-}
-
-pub async fn min_balance_over<R: Rpc + ?Sized>(
-    rpc: &R,
-    token: Address,
-    account: Address,
-    from_block: u64,
-    to_block: u64,
-    max_range: u64,
-) -> Result<(BigUint, LogMetrics), ChainError> {
-    let accounts = BTreeSet::from([account]);
-    let (mut minimums, metrics) =
-        min_balances_over(rpc, token, &accounts, from_block, to_block, max_range).await?;
-    let minimum = minimums.remove(&account).ok_or_else(|| {
-        ChainError::InvalidConfiguration("missing replayed account minimum".to_owned())
-    })?;
-    Ok((minimum, metrics))
+    let asset = Asset::Erc1155(collection, id);
+    minimums_over(rpc, asset, accounts, from_block, to_block, max_range).await
 }
 
 fn values_for_id(ids: &[U256], values: &[U256], wanted: U256) -> Result<BigUint, ChainError> {
@@ -1828,85 +2146,8 @@ fn values_for_id(ids: &[U256], values: &[U256], wanted: U256) -> Result<BigUint,
         }))
 }
 
-/// Lowest ERC-1155 balance of `id` each account held in `from_block..=to_block`.
-///
-/// One log query covers every account, so the cost does not grow with the number of claims.
-/// Per-account queries let a few dozen cheap booster claims exhaust the settlement deadline.
-pub async fn min_erc1155_balances_over<R: Rpc + ?Sized>(
-    rpc: &R,
-    collection: Address,
-    accounts: &BTreeSet<Address>,
-    id: &BigUint,
-    from_block: u64,
-    to_block: u64,
-    max_range: u64,
-) -> Result<(BTreeMap<Address, BigUint>, LogMetrics), ChainError> {
-    let read = |range| {
-        min_erc1155_balances_once(rpc, collection, accounts, id, from_block, to_block, range)
-    };
-    match read(max_range).await {
-        Err(error) if should_rescan(&error, max_range) => read(RESCAN_LOG_RANGE).await,
-        result => result,
-    }
-}
-
-async fn min_erc1155_balances_once<R: Rpc + ?Sized>(
-    rpc: &R,
-    collection: Address,
-    accounts: &BTreeSet<Address>,
-    id: &BigUint,
-    from_block: u64,
-    to_block: u64,
-    max_range: u64,
-) -> Result<(BTreeMap<Address, BigUint>, LogMetrics), ChainError> {
-    let starting_balances = erc1155_balances_at(rpc, collection, accounts, id, from_block).await?;
-    if accounts.is_empty() || to_block <= from_block {
-        return Ok((starting_balances, LogMetrics::default()));
-    }
-    let single = topic_hash(IERC1155::TransferSingle::SIGNATURE_HASH);
-    let batch = topic_hash(IERC1155::TransferBatch::SIGNATURE_HASH);
-    let filter = LogFilter {
-        address: collection.to_string(),
-        topics: vec![Value::Array(vec![single.clone(), batch])],
-    };
-    let (logs, metrics) = get_logs(rpc, &filter, from_block + 1, to_block, max_range).await?;
-    let wanted = big_to_u256(id, "ERC1155 id")?;
-    let mut deltas = AccountDeltas::new();
-    for log in &logs {
-        let (from, to, value) = if log.topics.first().map(String::as_str) == single.as_str() {
-            let event = decode_event::<IERC1155::TransferSingle>(log)?;
-            let value = if event.id == wanted {
-                u256_to_big(event.value)
-            } else {
-                BigUint::from(0u8)
-            };
-            (event.from, event.to, value)
-        } else {
-            let event = decode_event::<IERC1155::TransferBatch>(log)?;
-            let value = values_for_id(&event.ids, &event.values, wanted)?;
-            (event.from, event.to, value)
-        };
-        add_account_deltas(
-            &mut deltas,
-            accounts,
-            (log.block_number, log.log_index),
-            from_alloy(from),
-            from_alloy(to),
-            &value,
-        );
-    }
-    let ending_balances = erc1155_balances_at(rpc, collection, accounts, id, to_block).await?;
-    let minimums = replay_minimums(
-        collection,
-        starting_balances,
-        deltas,
-        &ending_balances,
-        to_block,
-    )?;
-    Ok((minimums, metrics))
-}
-
-pub async fn token_block_integral<R: Rpc + ?Sized>(
+/// Balance multiplied by blocks held, over `from_block..to_block`.
+async fn token_block_integral<R: Rpc + ?Sized>(
     rpc: &R,
     token: Address,
     account: Address,
@@ -1914,72 +2155,18 @@ pub async fn token_block_integral<R: Rpc + ?Sized>(
     to_block: u64,
     max_range: u64,
 ) -> Result<(BigUint, LogMetrics), ChainError> {
-    if to_block <= from_block {
-        return Ok((BigUint::from(0u8), LogMetrics::default()));
-    }
     let mut balance = balance_of_at(rpc, token, account, from_block).await?;
-    let from_filter = LogFilter {
-        address: token.to_string(),
-        topics: vec![
-            topic_hash(IERC20::Transfer::SIGNATURE_HASH),
-            address_topic(account),
-        ],
-    };
-    let to_filter = LogFilter {
-        address: token.to_string(),
-        topics: vec![
-            topic_hash(IERC20::Transfer::SIGNATURE_HASH),
-            Value::Null,
-            address_topic(account),
-        ],
-    };
-    let (outgoing, outgoing_metrics) =
-        get_logs(rpc, &from_filter, from_block + 1, to_block, max_range).await?;
-    let (incoming, incoming_metrics) =
-        get_logs(rpc, &to_filter, from_block + 1, to_block, max_range).await?;
-    let mut deltas = BTreeMap::new();
-    for log in outgoing {
-        let event = decode_event::<IERC20::Transfer>(&log)?;
-        add_delta(&mut deltas, &log, u256_to_big(event.value), false);
-    }
-    for log in incoming {
-        let event = decode_event::<IERC20::Transfer>(&log)?;
-        add_delta(&mut deltas, &log, u256_to_big(event.value), true);
-    }
-
-    let mut accumulator = BigUint::from(0u8);
+    let start = BTreeMap::from([(account, balance.clone())]);
+    let mut history =
+        erc20_balance_history(rpc, token, &start, from_block, to_block, max_range).await?;
+    let mut integral = BigUint::from(0u8);
     let mut cursor = from_block;
-    for ((block, index), delta) in deltas {
-        accumulator += &balance * BigUint::from(block - cursor);
-        cursor = block;
-        if delta.inflow >= delta.outflow {
-            balance += delta.inflow - delta.outflow;
-        } else {
-            let decrease = delta.outflow - delta.inflow;
-            if decrease > balance {
-                return Err(ChainError::ReplayUnderflow {
-                    asset: token,
-                    block,
-                    index,
-                });
-            }
-            balance -= decrease;
-        }
+    for (block, next) in history.balances.remove(&account).unwrap_or_default() {
+        integral += balance * BigUint::from(block - cursor);
+        (cursor, balance) = (block, next);
     }
-    accumulator += &balance * BigUint::from(to_block - cursor);
-    let actual = balance_of_at(rpc, token, account, to_block).await?;
-    if actual != balance {
-        return Err(ChainError::BalanceReplayMismatch {
-            asset: token,
-            replayed: balance,
-            actual,
-            block: to_block,
-        });
-    }
-    Ok((
-        accumulator,
-        merge_log_metrics(outgoing_metrics, incoming_metrics),
-    ))
+    integral += balance * BigUint::from(to_block - cursor);
+    Ok((integral, history.metrics))
 }
 
 pub async fn earned_score_of<R: Rpc + ?Sized>(
@@ -2076,74 +2263,7 @@ pub struct TokenTransfer {
     pub log_index: u64,
 }
 
-/// Every transfer to or from one of `accounts`, in chain order.
-pub async fn erc20_transfers_for_accounts<R: Rpc + ?Sized>(
-    rpc: &R,
-    token: Address,
-    accounts: &BTreeSet<Address>,
-    from_block: u64,
-    to_block: u64,
-    max_range: u64,
-) -> Result<(Vec<TokenTransfer>, LogMetrics), ChainError> {
-    if to_block < from_block || accounts.is_empty() {
-        return Ok((Vec::new(), LogMetrics::default()));
-    }
-    let account_topics = accounts
-        .iter()
-        .copied()
-        .map(address_topic)
-        .collect::<Vec<_>>();
-    let transfer = topic_hash(IERC20::Transfer::SIGNATURE_HASH);
-    let filters = account_topics
-        .chunks(64)
-        .flat_map(|batch| {
-            let options = Value::Array(batch.to_vec());
-            [
-                vec![transfer.clone(), options.clone()],
-                vec![transfer.clone(), Value::Null, options],
-            ]
-        })
-        .map(|topics| LogFilter {
-            address: token.to_string(),
-            topics,
-        })
-        .collect::<Vec<_>>();
-    let parts = stream::iter(filters)
-        .map(|filter| async move { get_logs(rpc, &filter, from_block, to_block, max_range).await })
-        .buffered(ACCOUNT_FILTERS_AT_ONCE)
-        .try_collect::<Vec<_>>()
-        .await?;
-    // A transfer between two tracked accounts is returned by both directions.
-    let mut unique = BTreeMap::<(u64, u64), RpcLog>::new();
-    let mut metrics = LogMetrics::default();
-    for (logs, query_metrics) in parts {
-        metrics = merge_log_metrics(metrics, query_metrics);
-        for log in logs {
-            let key = (log.block_number, log.log_index);
-            if let Some(previous) = unique.insert(key, log.clone())
-                && previous != log
-            {
-                return Err(ChainError::InvalidConfiguration(format!(
-                    "conflicting duplicate transfer log at {}:{}",
-                    key.0, key.1
-                )));
-            }
-        }
-    }
-    let mut transfers = Vec::with_capacity(unique.len());
-    for (_, log) in unique {
-        let event = decode_event::<IERC20::Transfer>(&log)?;
-        transfers.push(TokenTransfer {
-            from: from_alloy(event.from),
-            to: from_alloy(event.to),
-            value: u256_to_big(event.value),
-            block_number: log.block_number,
-            log_index: log.log_index,
-        });
-    }
-    Ok((transfers, metrics))
-}
-
+/// Every transfer of a token, for the local full index. Reads complete logs only.
 pub async fn erc20_transfers<R: Rpc + ?Sized>(
     rpc: &R,
     token: Address,

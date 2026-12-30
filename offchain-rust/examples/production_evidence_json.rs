@@ -60,7 +60,7 @@ fn block_number(value: &str) -> Result<u64, Error> {
 fn metric_json(metrics: LogMetrics) -> Value {
     json!({
         "requests": metrics.requests,
-        "bisections": metrics.bisections,
+        "splits": metrics.splits,
         "errors": metrics.errors,
         "elapsedMs": metrics.elapsed_ms,
     })
@@ -415,7 +415,7 @@ async fn planned_benchmark(arguments: &[String]) -> Result<Value, Box<dyn std::e
             )
             .await?;
             raw_metrics.requests = raw_metrics.requests.saturating_add(metrics.requests);
-            raw_metrics.bisections = raw_metrics.bisections.saturating_add(metrics.bisections);
+            raw_metrics.splits = raw_metrics.splits.saturating_add(metrics.splits);
             raw_metrics.errors = raw_metrics.errors.saturating_add(metrics.errors);
             raw_metrics.elapsed_ms = raw_metrics.elapsed_ms.saturating_add(metrics.elapsed_ms);
             score

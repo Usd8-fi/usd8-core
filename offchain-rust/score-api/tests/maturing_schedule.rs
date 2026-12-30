@@ -5,11 +5,11 @@ use num_bigint::BigUint;
 use num_traits::Zero;
 use std::str::FromStr;
 use usd8_score_api::{
-    MaturingRatePoint, WindowBalanceEvent, advance_token_checkpoint, balance_events,
-    live_score_per_second, maturing_schedule, new_token_checkpoint, token_numerator,
+    MaturingRatePoint, WindowBalanceEvent, advance_token_checkpoint, live_score_per_second,
+    maturing_schedule, new_token_checkpoint, token_numerator,
 };
 use usd8_settlement::Address;
-use usd8_settlement::chain::{RatePoint, ScoredToken, TokenTransfer};
+use usd8_settlement::chain::{RatePoint, ScoredToken};
 
 const WAD: u64 = 1_000_000_000_000_000_000;
 const START: u64 = 100;
@@ -18,14 +18,6 @@ const REFERENCE: u64 = 600;
 
 fn address(value: &str) -> Address {
     Address::from_str(value).unwrap()
-}
-
-fn account() -> Address {
-    address("0x000000000000000000000000000000000000a11c")
-}
-
-fn other() -> Address {
-    address("0x000000000000000000000000000000000000b0b0")
 }
 
 fn tokens(n: u64) -> BigUint {
@@ -50,56 +42,25 @@ fn token() -> ScoredToken {
     }
 }
 
-fn transfer(
-    from: Address,
-    to: Address,
-    value: BigUint,
-    block_number: u64,
-    log_index: u64,
-) -> TokenTransfer {
-    TokenTransfer {
-        from,
-        to,
-        value,
-        block_number,
-        log_index,
-    }
-}
-
-/// Deposit before the cutoff, a deposit and a partial withdrawal inside the
-/// window, and a self-transfer that changes nothing.
-fn history() -> Vec<TokenTransfer> {
-    let (me, them) = (account(), other());
-    vec![
-        transfer(them, me, tokens(20), 150, 0),
-        transfer(them, me, tokens(30), 400, 0),
-        transfer(me, me, tokens(5), 410, 0),
-        transfer(me, them, tokens(4), 520, 0),
-        transfer(me, them, tokens(6), 520, 1),
-    ]
+/// Balance after a deposit before the cutoff, and after a deposit and a partial withdrawal
+/// inside the window.
+fn history() -> Vec<(u64, BigUint)> {
+    vec![(150, tokens(20)), (400, tokens(50)), (520, tokens(40))]
 }
 
 fn hash(block: u64) -> String {
     format!("0x{block:064x}")
 }
 
-/// Full replay of every transfer up to `block`, as the score service would do.
+/// Full replay up to `block`, as the score service would do.
 fn replay_to(block: u64) -> usd8_score_api::TokenCheckpoint {
     let scored = token();
     let mut checkpoint = new_token_checkpoint(&scored, START, BigUint::zero(), hash(START));
-    let transfers: Vec<_> = history()
+    let balances: Vec<_> = history()
         .into_iter()
-        .filter(|t| t.block_number <= block)
+        .filter(|(changed, _)| *changed <= block)
         .collect();
-    advance_token_checkpoint(
-        &mut checkpoint,
-        &scored,
-        account(),
-        &transfers,
-        block,
-        hash(block),
-    )
-    .unwrap();
+    advance_token_checkpoint(&mut checkpoint, &scored, &balances, block, hash(block)).unwrap();
     checkpoint
 }
 
@@ -108,15 +69,9 @@ fn matured_score_at(cutoff: u64) -> BigUint {
 }
 
 fn window_events() -> Vec<WindowBalanceEvent> {
-    let at_cutoff = replay_to(CUTOFF);
-    let start = BigUint::from_str(&at_cutoff.account.balance).unwrap();
-    let in_window: Vec<_> = history()
+    history()
         .into_iter()
-        .filter(|t| t.block_number > CUTOFF && t.block_number <= REFERENCE)
-        .collect();
-    balance_events(&start, account(), &in_window)
-        .unwrap()
-        .into_iter()
+        .filter(|(block, _)| (CUTOFF + 1..=REFERENCE).contains(block))
         .map(|(block, balance)| WindowBalanceEvent {
             token: token().token.to_string(),
             block: block.to_string(),
@@ -153,23 +108,6 @@ fn predicted_matured_at(cutoff: u64) -> BigUint {
 }
 
 #[test]
-fn balance_events_keep_the_last_balance_per_block_and_ignore_self_transfers() {
-    let events = window_events();
-    let blocks_and_balances: Vec<_> = events
-        .iter()
-        .map(|e| (e.block.as_str(), e.balance.clone()))
-        .collect();
-    assert_eq!(
-        blocks_and_balances,
-        vec![
-            ("400", tokens(50).to_string()),
-            ("410", tokens(50).to_string()),
-            ("520", tokens(40).to_string())
-        ],
-    );
-}
-
-#[test]
 fn schedule_starts_at_the_maturing_rate_and_ends_at_the_live_rate() {
     let scored = token();
     let points = schedule();
@@ -186,8 +124,7 @@ fn schedule_starts_at_the_maturing_rate_and_ends_at_the_live_rate() {
             .unwrap()
             .to_string(),
     );
-    // Deposit at 400, rate doubling at 450, withdrawal at 520; the self-transfer
-    // at 410 leaves the rate unchanged and adds no point.
+    // Deposit at 400, rate doubling at 450, withdrawal at 520.
     let blocks: Vec<_> = points.iter().map(|p| p.from_block.as_str()).collect();
     assert_eq!(blocks, vec!["300", "400", "450", "520"]);
 }

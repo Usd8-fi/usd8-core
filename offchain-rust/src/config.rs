@@ -14,10 +14,10 @@ use thiserror::Error;
 /// Registry's incident-open TWAP window ending at the claim deadline, not one
 /// reading at the claim-deadline block. Unavailable readings are skipped if two
 /// thirds of the window is usable; excluded pools are no longer priced.
-/// 5.3.0: same rules and same roots. The commitment changes because history is read in
-/// wider ranges and `logResultCap` no longer exists.
+/// 5.3.0: the holding check uses end-of-block balances. The commitment also changes because
+/// history is read in wider ranges and `logResultCap` no longer exists.
 pub const CONFIG_VERSION: &str = "5.3.0";
-/// Widest `eth_getLogs` request. Refused ranges are halved, so this only sets the first try.
+/// Widest `eth_getLogs` request. Refused ranges are split, so this only sets the first try.
 pub const MAX_LOG_RANGE: u64 = 100_000;
 /// Range used to repeat a read whose result did not match chain state.
 pub const RESCAN_LOG_RANGE: u64 = 1_000;

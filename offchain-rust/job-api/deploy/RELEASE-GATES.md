@@ -87,7 +87,7 @@ Audits deny warnings. Newly surfaced unmaintained/yanked packages must be resolv
 
 ## Worker size and time limits
 
-- The enclave has 24,576 MiB and 6 vCPUs, so `INSTANCE_TYPE` must be `m6i.2xlarge` (32 GiB, 8 vCPUs) or larger. A `c6i.xlarge` cannot start it.
-- Limits are nested so the innermost reports first: enclave 7,200 s, parent 7,500 s, systemd 8,400 s, worker lifetime 9,000 s. `JANITOR_MAX_AGE_SECONDS` and, if set, `USD8_TEE_MAX_AGE_SECONDS` must be at least 8,400. Finalization rejects less, and both Lambdas refuse to start.
+- The enclave has 12,288 MiB and 2 vCPUs, so `INSTANCE_TYPE` must be `m6i.xlarge` (16 GiB, 4 vCPUs) or larger. A `c6i.xlarge` cannot start it. A normal settlement needs under 100 MB; the worst synthetic attack, with 1,000 claimants whose balances change in every block, needs 6.4 GB.
+- Limits are nested so the innermost reports first: enclave 7,200 s, parent 7,500 s, systemd 8,400 s, worker lifetime 9,000 s. `JANITOR_MAX_AGE_SECONDS` and, if set, `USD8_TEE_MAX_AGE_SECONDS` must be at least 9,000. Finalization rejects less, and both Lambdas refuse to start.
 - Deploy the job API and janitor before or together with the image. An old janitor would terminate a long settlement after its shorter limit.
 - **Check before mainnet:** the worker uploads its result through a link the job API signs at launch. S3 stops accepting such a link when the Lambda's own credentials expire, even if the link says otherwise. Run one Sepolia job that uploads at least 2 h 10 min after launch. If it fails with `ExpiredToken`, sign the link with longer-lived credentials first.

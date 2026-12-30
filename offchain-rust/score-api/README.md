@@ -31,14 +31,13 @@ The public display score ordinarily uses a fixed UTC daily snapshot, separate fr
 `maturedGrossEarnedScore` is accrued only through `scoreCutoffBlock` (`referenceBlock - minHoldingRequired`). `availableScore` is `max(maturedGrossEarnedScore - scoreSpent, 0)`, so recent score remains visible but cannot be spent before it matures. Claim/settlement code must independently replay the authoritative score and must not use this public snapshot.
 
 The public Score service asks for each account's whole catch-up range in one `eth_getLogs`
-request (`LogRange::Adaptive`), so its cost follows the account's transfer count rather than
-the blocks elapsed since its last checkpoint. If the provider refuses the range as too wide,
-the window is halved and the narrower window is reused for the rest of that query. This does
-not change settlement's measured `BootstrapConfig`/`MAX_LOG_RANGE` of 1,000 blocks. Score
-queries retain the 1,000-result cap, response-byte cap, result-cap bisection, complete
-single-block receipt fallback, and the reader's request, transport-attempt, bisection, and
-duration budgets. The wider initial range therefore changes request granularity, not
-completeness or fail-closed behavior.
+request, so its cost follows the account's transfer count rather than the blocks elapsed since
+its last checkpoint. It uses the same reader as settlement: a refused range is split into ten,
+and once a refused range is 1,000 blocks or shorter the account's balance is read at each of its
+blocks instead. Filling blocks with transfers to an account therefore cannot change its score.
+One calculation makes at most 5,000 RPC requests (`MAX_REQUESTS_PER_SCORE`). Someone who fills
+enough blocks can still make one account's score unavailable here, but not in a settlement,
+which has no such limit.
 
 The same response also includes `snapshotTimestamp`, `grossScorePerSecond`, and
 `maturingScorePerSecond` so the frontend can extrapolate Total and Available Score locally

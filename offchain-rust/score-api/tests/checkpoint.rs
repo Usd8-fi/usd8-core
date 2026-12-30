@@ -5,7 +5,7 @@ use usd8_score_api::{
     live_score_per_second, new_token_checkpoint, token_numerator,
 };
 use usd8_settlement::Address;
-use usd8_settlement::chain::{RatePoint, ScoredToken, TokenTransfer};
+use usd8_settlement::chain::{RatePoint, ScoredToken};
 
 fn address(value: &str) -> Address {
     Address::from_str(value).unwrap()
@@ -28,36 +28,20 @@ fn token() -> ScoredToken {
     }
 }
 
-fn transfers(account: Address) -> Vec<TokenTransfer> {
-    vec![
-        TokenTransfer {
-            from: account,
-            to: address("0x000000000000000000000000000000000000b0b0"),
-            value: BigUint::from(40u8),
-            block_number: 4,
-            log_index: 1,
-        },
-        TokenTransfer {
-            from: address("0x000000000000000000000000000000000000b0b0"),
-            to: account,
-            value: BigUint::from(10u8),
-            block_number: 8,
-            log_index: 2,
-        },
-    ]
+/// 40 leave in block 4 and 10 come back in block 8.
+fn balances() -> Vec<(u64, BigUint)> {
+    vec![(4, BigUint::from(60u8)), (8, BigUint::from(70u8))]
 }
 
 #[test]
 fn persisted_incremental_checkpoint_matches_one_shot_replay() {
-    let account = address("0x000000000000000000000000000000000000a11c");
     let scored = token();
     let mut one_shot =
         new_token_checkpoint(&scored, 2, BigUint::from(100u8), format!("0x{:064x}", 2));
     advance_token_checkpoint(
         &mut one_shot,
         &scored,
-        account,
-        &transfers(account),
+        &balances(),
         10,
         format!("0x{:064x}", 10),
     )
@@ -68,8 +52,7 @@ fn persisted_incremental_checkpoint_matches_one_shot_replay() {
     advance_token_checkpoint(
         &mut incremental,
         &scored,
-        account,
-        &transfers(account)[..1],
+        &balances()[..1],
         5,
         format!("0x{:064x}", 5),
     )
@@ -77,8 +60,7 @@ fn persisted_incremental_checkpoint_matches_one_shot_replay() {
     advance_token_checkpoint(
         &mut incremental,
         &scored,
-        account,
-        &transfers(account)[1..],
+        &balances()[1..],
         10,
         format!("0x{:064x}", 10),
     )
@@ -89,6 +71,30 @@ fn persisted_incremental_checkpoint_matches_one_shot_replay() {
         token_numerator(&incremental, &scored, 10).unwrap(),
         BigUint::from(900u16) * BigUint::from(1_000_000_000_000_000_000u64),
     );
+}
+
+#[test]
+fn balances_out_of_order_or_outside_the_replayed_blocks_are_rejected() {
+    let scored = token();
+    let one = BigUint::from(1u8);
+    for balances in [
+        vec![(2, one.clone())],
+        vec![(11, one.clone())],
+        vec![(5, one.clone()), (5, one.clone())],
+        vec![(6, one.clone()), (5, one.clone())],
+    ] {
+        let mut checkpoint = new_token_checkpoint(&scored, 2, one.clone(), format!("0x{:064x}", 2));
+        assert!(matches!(
+            advance_token_checkpoint(
+                &mut checkpoint,
+                &scored,
+                &balances,
+                10,
+                format!("0x{:064x}", 10)
+            ),
+            Err(IncrementalScoreError::InvalidTransferOrder)
+        ));
+    }
 }
 
 #[test]
@@ -166,21 +172,13 @@ fn token_score_snapshot_uses_the_existing_score_response_shape() {
 
 #[test]
 fn persisted_checkpoint_rejects_historical_rate_edits() {
-    let account = address("0x000000000000000000000000000000000000a11c");
     let scored = token();
     let mut checkpoint =
         new_token_checkpoint(&scored, 2, BigUint::from(100u8), format!("0x{:064x}", 2));
     let mut edited = scored.clone();
     edited.rates[0].rate += BigUint::from(1u8);
-    let error = advance_token_checkpoint(
-        &mut checkpoint,
-        &edited,
-        account,
-        &[],
-        3,
-        format!("0x{:064x}", 3),
-    )
-    .unwrap_err();
+    let error = advance_token_checkpoint(&mut checkpoint, &edited, &[], 3, format!("0x{:064x}", 3))
+        .unwrap_err();
     assert!(matches!(error, IncrementalScoreError::RateHistoryMismatch));
 }
 
@@ -199,28 +197,12 @@ fn persisted_checkpoint_rejects_malformed_numeric_state() {
 
 #[test]
 fn persisted_checkpoint_rejects_retroactive_rate_append() {
-    let account = address("0x000000000000000000000000000000000000a11c");
     let scored = token();
     let mut checkpoint =
         new_token_checkpoint(&scored, 2, BigUint::from(100u8), format!("0x{:064x}", 2));
-    advance_token_checkpoint(
-        &mut checkpoint,
-        &scored,
-        account,
-        &[],
-        7,
-        format!("0x{:064x}", 7),
-    )
-    .unwrap();
+    advance_token_checkpoint(&mut checkpoint, &scored, &[], 7, format!("0x{:064x}", 7)).unwrap();
     checkpoint.rates.pop();
-    let error = advance_token_checkpoint(
-        &mut checkpoint,
-        &scored,
-        account,
-        &[],
-        8,
-        format!("0x{:064x}", 8),
-    )
-    .unwrap_err();
+    let error = advance_token_checkpoint(&mut checkpoint, &scored, &[], 8, format!("0x{:064x}", 8))
+        .unwrap_err();
     assert!(matches!(error, IncrementalScoreError::RetroactiveRate));
 }

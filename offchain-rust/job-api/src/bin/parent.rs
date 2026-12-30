@@ -228,9 +228,9 @@ mod linux {
                 "--eif-path",
                 &config.eif_path,
                 "--cpu-count",
-                "6",
+                "2",
                 "--memory",
-                "24576",
+                "12288",
                 "--enclave-cid",
                 &ENCLAVE_CID.to_string(),
             ])

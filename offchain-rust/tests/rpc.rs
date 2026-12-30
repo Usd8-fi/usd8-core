@@ -1,10 +1,12 @@
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use usd8_settlement::rpc::{
-    HttpRpc, LogFilter, Rpc, RpcError, RpcMetrics, get_logs, validate_rpc_endpoint,
+    HttpRpc, LimitedRpc, LogFilter, LogMetrics, LogPart, Rpc, RpcError, RpcMetrics, get_logs,
+    read_logs, validate_rpc_endpoint,
 };
 
 async fn mock_http(responses: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
@@ -473,14 +475,14 @@ fn json_error(code: i64, message: &str) -> RpcError {
 
 type LogAnswer = dyn Fn(u64, u64) -> Option<RpcError> + Send + Sync;
 
-/// Serves `logs`, unless `refuse` returns an error for the requested range. Receipts always
-/// contain everything.
+/// Serves `logs`, unless `refuse` returns an error for the requested range. `alive` is whether
+/// it still answers a trivial request.
 #[derive(Clone)]
 struct Provider {
     logs: Arc<Vec<Value>>,
     refuse: Arc<LogAnswer>,
     calls: Arc<Mutex<Vec<(u64, u64)>>>,
-    receipts: Arc<Mutex<Vec<u64>>>,
+    alive: bool,
 }
 
 fn provider(
@@ -491,18 +493,13 @@ fn provider(
         logs: Arc::new(logs),
         refuse: Arc::new(refuse),
         calls: Arc::default(),
-        receipts: Arc::default(),
+        alive: true,
     }
 }
 
 #[async_trait]
 impl Rpc for Provider {
     async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
-        let in_block = |block: u64| {
-            self.logs
-                .iter()
-                .filter(move |log| block_number(&log["blockNumber"]) == block)
-        };
         match method {
             "eth_getLogs" => {
                 let from = block_number(&params[0]["fromBlock"]);
@@ -518,30 +515,11 @@ impl Rpc for Provider {
                     .cloned()
                     .collect())
             }
-            "eth_getBlockByNumber" => Ok(json!({
-                "number": params[0],
-                "hash": format!("0x{}", "aa".repeat(32)),
-                "gasLimit": "0x3938700",
-                "transactions": in_block(block_number(&params[0]))
-                    .map(|log| log["transactionHash"].clone())
-                    .collect::<Vec<_>>()
-            })),
-            "eth_getBlockReceipts" => {
-                let block = block_number(&params[0]);
-                self.receipts.lock().unwrap().push(block);
-                Ok(in_block(block)
-                    .enumerate()
-                    .map(|(index, log)| {
-                        json!({
-                            "blockHash": format!("0x{}", "aa".repeat(32)),
-                            "blockNumber": params[0],
-                            "transactionHash": log["transactionHash"],
-                            "transactionIndex": format!("0x{index:x}"),
-                            "logs": [log]
-                        })
-                    })
-                    .collect())
-            }
+            "eth_blockNumber" if self.alive => Ok(json!("0x1")),
+            "eth_blockNumber" => Err(RpcError::Transport {
+                method: method.to_owned(),
+                message: "timed out".to_owned(),
+            }),
             _ => unreachable!("{method}"),
         }
     }
@@ -549,6 +527,35 @@ impl Rpc for Provider {
     fn metrics(&self) -> RpcMetrics {
         RpcMetrics::default()
     }
+}
+
+/// The blocks of all logs, and the blocks whose logs could not be read.
+async fn read_down_to(
+    min_range: u64,
+    rpc: &Provider,
+    from: u64,
+    to: u64,
+) -> Result<(Vec<u64>, Vec<u64>, LogMetrics), RpcError> {
+    let (mut logs, mut unread) = (Vec::new(), Vec::new());
+    let metrics = read_logs(rpc, &filter(), from, to, 100_000, min_range, |part| {
+        match part {
+            LogPart::Logs(part) => logs.extend(blocks(&part)),
+            LogPart::Unread(from, to, _) => unread.extend(from..=to),
+        }
+        Ok::<_, RpcError>(())
+    })
+    .await?;
+    logs.sort_unstable();
+    unread.sort_unstable();
+    Ok((logs, unread, metrics))
+}
+
+async fn read(
+    rpc: &Provider,
+    from: u64,
+    to: u64,
+) -> Result<(Vec<u64>, Vec<u64>, LogMetrics), RpcError> {
+    read_down_to(1, rpc, from, to).await
 }
 
 fn blocks(logs: &[usd8_settlement::rpc::RpcLog]) -> Vec<u64> {
@@ -599,10 +606,9 @@ async fn whole_scoring_history_needs_one_request_per_100k_blocks() {
     assert!(calls.windows(2).all(|pair| pair[0].1 + 1 == pair[1].0));
 }
 
-/// More than 1,000 results used to be treated as truncated, which sent the stuffed block to
-/// the full-receipts path that could not fit it.
+/// More than 1,000 results used to be treated as truncated.
 #[tokio::test]
-async fn more_than_a_thousand_results_are_accepted_without_a_receipt_download() {
+async fn more_than_a_thousand_results_are_accepted() {
     let source = (0..5_000).map(|index| log(500, index)).collect::<Vec<_>>();
     let rpc = provider(source, |_, _| None);
     let (logs, metrics) = get_logs(&rpc, &filter(), 1, 100_000, 100_000)
@@ -610,11 +616,10 @@ async fn more_than_a_thousand_results_are_accepted_without_a_receipt_download() 
         .unwrap();
     assert_eq!(logs.len(), 5_000);
     assert_eq!(metrics.requests, 1);
-    assert!(rpc.receipts.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn every_refusal_wording_narrows_to_the_stuffed_block_and_reads_its_receipts() {
+async fn every_refusal_wording_narrows_to_the_stuffed_block() {
     const STUFFED: u64 = 26_250_000;
     let refusals: Vec<fn() -> RpcError> = vec![
         || {
@@ -646,52 +651,64 @@ async fn every_refusal_wording_narrows_to_the_stuffed_block_and_reads_its_receip
         },
     ];
     for refusal in refusals {
-        let (mut source, mut expected) = sparse_history();
-        source.extend((0..1_200).map(|index| log(STUFFED, 100 + index)));
-        expected.extend([STUFFED; 1_200]);
-        expected.sort_unstable();
+        let (source, expected) = sparse_history();
         let rpc = provider(source, move |from, to| {
             (from..=to).contains(&STUFFED).then(refusal)
         });
-        let (logs, metrics) = get_logs(&rpc, &filter(), SPAN_FROM, SPAN_TO, 100_000)
-            .await
-            .unwrap();
-        assert_eq!(blocks(&logs), expected);
-        assert_eq!(rpc.receipts.lock().unwrap().as_slice(), [STUFFED]);
-        // 17 halvings of one window. Only the failing half is split again.
-        assert!(metrics.bisections <= 17, "{} splits", metrics.bisections);
-        assert!(metrics.requests <= 5 + 2 * 17 + 2, "{}", metrics.requests);
+        let (logs, unread, metrics) = read(&rpc, SPAN_FROM, SPAN_TO).await.unwrap();
+        assert_eq!(logs, expected);
+        assert_eq!(unread, [STUFFED]);
+        // One window down to one block in five steps. Only the failing part is split again.
+        assert_eq!((metrics.splits, metrics.requests), (5, 5 + 5 * 10));
+        // Claims have no such fallback, so an incomplete list is an error.
+        assert_eq!(
+            get_logs(&rpc, &filter(), SPAN_FROM, SPAN_TO, 100_000)
+                .await
+                .unwrap_err()
+                .to_string(),
+            refusal().to_string()
+        );
     }
 }
 
+/// The old limit was 512 blocks: one more, for about 14 ETH, stopped every settlement.
 #[tokio::test]
-async fn hundreds_of_stuffed_blocks_are_isolated_but_a_provider_that_refuses_all_is_not_chased() {
-    let stuffed = (0..400).map(|index| 1 + index * 249).collect::<Vec<u64>>();
-    let logs = stuffed
-        .iter()
-        .enumerate()
-        .map(|(index, block)| log(*block, index as u64))
-        .collect();
-    let refused = stuffed.clone();
-    let rpc = provider(logs, move |from, to| {
-        let next = refused.partition_point(|block| *block < from);
-        refused
-            .get(next)
-            .is_some_and(|block| *block <= to)
-            .then(|| json_error(-32_602, "query returns too many logs"))
-    });
-    let (logs, _) = get_logs(&rpc, &filter(), 1, 100_000, 100_000)
-        .await
-        .unwrap();
-    assert_eq!(blocks(&logs), stuffed);
-    assert_eq!(rpc.receipts.lock().unwrap().len(), 400);
+async fn any_number_of_stuffed_blocks_is_isolated() {
+    for stuffed in [
+        (0..5_000).map(|index| 1 + index * 19).collect::<Vec<u64>>(),
+        (20_000..50_000).collect(),
+    ] {
+        let refused = stuffed.clone();
+        let rpc = provider(vec![log(99_999, 1)], move |from, to| {
+            let next = refused.partition_point(|block| *block < from);
+            refused
+                .get(next)
+                .is_some_and(|block| *block <= to)
+                .then(|| json_error(-32_602, "query returns too many logs"))
+        });
+        let (logs, unread, metrics) = read(&rpc, 1, 100_000).await.unwrap();
+        assert_eq!(logs, [99_999]);
+        assert_eq!(unread, stuffed);
+        assert!(metrics.requests < 13 * stuffed.len() as u64);
+    }
 
+    // Stopping at 1,000 blocks: the whole window costs at most 111 requests, however many
+    // blocks are stuffed, and every stuffed block is inside a range handed over as unread.
+    let stuffed = (0..100_000).step_by(97).collect::<BTreeSet<u64>>();
+    let refused = stuffed.clone();
+    let rpc = provider(vec![log(99_999, 1)], move |from, to| {
+        let error = || json_error(-32_602, "query returns too many logs");
+        refused.range(from..=to).next().map(|_| error())
+    });
+    let (logs, unread, metrics) = read_down_to(1_000, &rpc, 0, 99_999).await.unwrap();
+    assert!(logs.is_empty() && unread.into_iter().eq(0..100_000));
+    assert_eq!(metrics.requests, 1 + 10 + 100);
+
+    // Even a provider that serves no logs at all costs little more than a request per block.
     let rpc = provider(vec![], |_, _| Some(json_error(-32_000, "no")));
-    assert!(matches!(
-        get_logs(&rpc, &filter(), 1, 100_000, 100_000).await,
-        Err(RpcError::LogBudgetExceeded("block-receipts"))
-    ));
-    assert!(rpc.calls.lock().unwrap().len() < 1_100);
+    let (_, unread, metrics) = read(&rpc, 1, 5_000).await.unwrap();
+    assert_eq!(unread.len(), 5_000);
+    assert_eq!(metrics.requests, 1 + 10 + 100 + 1_000 + 5_000);
 }
 
 #[tokio::test]
@@ -705,10 +722,8 @@ async fn a_provider_width_limit_is_learned_instead_of_rediscovered() {
         .await
         .unwrap();
     assert_eq!(blocks(&logs), expected);
-    // 6,250-block pieces: 67 accepted requests, plus the few refusals needed to learn that.
-    assert!(metrics.errors <= 5 * 4, "{} refusals", metrics.errors);
-    assert!(metrics.requests <= 67 + 5 * 5, "{}", metrics.requests);
-    assert!(rpc.receipts.lock().unwrap().is_empty());
+    // One refusal for each of the five ranges already asked for, then 10,000 blocks at a time.
+    assert_eq!((metrics.errors, metrics.requests), (5, 5 + 42));
 }
 
 /// Even if a stuffed block is refused with words that look like a width limit.
@@ -719,15 +734,13 @@ async fn a_misread_refusal_never_reduces_the_history_to_single_block_requests() 
             .contains(&50_000)
             .then(|| json_error(-32_000, "block range refused"))
     });
-    let (logs, metrics) = get_logs(&rpc, &filter(), 1, 100_000, 100_000)
-        .await
-        .unwrap();
-    assert_eq!(blocks(&logs), [50_000]);
+    let (_, unread, metrics) = read(&rpc, 1, 100_000).await.unwrap();
+    assert_eq!(unread, [50_000]);
     assert!(metrics.requests < 450, "{}", metrics.requests);
 }
 
 #[tokio::test]
-async fn an_unresponsive_provider_is_split_three_times_then_fails() {
+async fn an_outage_stops_the_read_but_a_block_the_provider_gives_up_on_does_not() {
     let outages: Vec<fn() -> RpcError> = vec![
         || RpcError::Transport {
             method: "eth_getLogs".to_owned(),
@@ -745,24 +758,44 @@ async fn an_unresponsive_provider_is_split_three_times_then_fails() {
         || json_error(-32_000, "request timed out"),
     ];
     for outage in outages {
-        let rpc = provider(vec![], move |_, _| Some(outage()));
-        assert!(get_logs(&rpc, &filter(), 1, 80_000, 100_000).await.is_err());
-        assert_eq!(
-            rpc.calls.lock().unwrap().as_slice(),
-            [(1, 80_000), (1, 40_000), (1, 20_000), (1, 10_000)]
-        );
-        // Never answered by downloading whole blocks.
-        assert!(rpc.receipts.lock().unwrap().is_empty());
+        // Nothing answers any more: stop at once instead of asking for ever smaller ranges.
+        let mut down = provider(vec![], move |_, _| Some(outage()));
+        down.alive = false;
+        let error = read(&down, 1, 80_000).await.unwrap_err();
+        assert_eq!(error.to_string(), outage().to_string());
+        assert_eq!(down.calls.lock().unwrap().as_slice(), [(1, 80_000)]);
 
         // A range that is merely too slow succeeds once it is narrower.
         let slow = provider(vec![log(70_000, 1)], move |from, to| {
-            (to - from + 1 > 20_000).then(outage)
+            (to - from + 1 > 2_000).then(outage)
         });
-        let (logs, _) = get_logs(&slow, &filter(), 1, 80_000, 100_000)
-            .await
-            .unwrap();
-        assert_eq!(blocks(&logs), [70_000]);
+        let (logs, unread, _) = read(&slow, 1, 80_000).await.unwrap();
+        assert_eq!((logs, unread), (vec![70_000], vec![]));
+
+        // One block so full that the provider gives up on it every time.
+        let stuffed = provider(vec![log(70_000, 1)], move |from, to| {
+            (from..=to).contains(&30_000).then(outage)
+        });
+        let (logs, unread, _) = read(&stuffed, 1, 80_000).await.unwrap();
+        assert_eq!((logs, unread), (vec![70_000], vec![30_000]));
     }
+}
+
+/// The public score API must not let one request spend the provider's credit.
+#[tokio::test]
+async fn a_calculation_stops_at_its_request_limit() {
+    let rpc = provider(vec![], |_, _| Some(json_error(-32_000, "no")));
+    let limited = LimitedRpc::new(&rpc, 300);
+    let error = read_logs(&limited, &filter(), 1, 100_000, 100_000, 1, |_| {
+        Ok::<_, RpcError>(())
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        RpcError::LogBudgetExceeded("calculation requests")
+    ));
+    assert_eq!(rpc.calls.lock().unwrap().len(), 300);
 }
 
 #[tokio::test]
@@ -791,15 +824,15 @@ async fn failures_a_smaller_range_cannot_fix_stop_at_once() {
 }
 
 /// HTTP server that answers each request with `answer(method, params)` as (status, body),
-/// and records how many requests of each kind were open at the same time.
+/// and records how many requests were open at the same time.
 async fn http_provider(
     delay_ms: u64,
     answer: impl Fn(&str, &Value) -> (u16, Value) + Send + Sync + 'static,
-) -> (String, Arc<Mutex<[usize; 4]>>) {
+) -> (String, Arc<Mutex<[usize; 2]>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    // [open logs, peak logs, open receipts, peak receipts]
-    let load = Arc::new(Mutex::new([0usize; 4]));
+    // [open, peak]
+    let load = Arc::new(Mutex::new([0usize; 2]));
     let seen = Arc::clone(&load);
     let answer = Arc::new(answer);
     tokio::spawn(async move {
@@ -822,22 +855,17 @@ async fn http_provider(
                     }
                 };
                 let method = request["method"].as_str().unwrap();
-                let slot = if method == "eth_getBlockReceipts" {
-                    2
-                } else {
-                    0
-                };
                 {
                     let mut load = seen.lock().unwrap();
-                    load[slot] += 1;
-                    load[slot + 1] = load[slot + 1].max(load[slot]);
+                    load[0] += 1;
+                    load[1] = load[1].max(load[0]);
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                 let (status, mut body) = answer(method, &request["params"]);
                 body["jsonrpc"] = json!("2.0");
                 body["id"] = request["id"].clone();
                 let body = body.to_string();
-                seen.lock().unwrap()[slot] -= 1;
+                seen.lock().unwrap()[0] -= 1;
                 let head = format!(
                     "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
@@ -894,7 +922,8 @@ async fn a_range_limit_explained_only_in_error_data_is_learned() {
     let (_, metrics) = get_logs(&rpc, &filter(), 1, 7_200, 10_000_000)
         .await
         .unwrap();
-    assert_eq!((metrics.errors, metrics.requests), (3, 11));
+    // 7,200 blocks in one request, then 1,000 at a time.
+    assert_eq!((metrics.errors, metrics.requests), (1, 9));
 }
 
 #[tokio::test]
@@ -943,30 +972,47 @@ async fn a_hanging_attempt_is_abandoned_after_three_seconds_and_repeated() {
 }
 
 #[tokio::test]
-async fn at_most_sixteen_requests_and_one_block_download_run_at_once() {
-    let (url, load) = http_provider(20, |method, params| {
-        let block = &params[0];
-        match method {
-            "eth_getLogs" => (
-                200,
-                json!({"error": {"code": -32000, "message": "too many results"}}),
-            ),
-            "eth_getBlockByNumber" => (
-                200,
-                json!({"result": {
-                    "number": block,
-                    "hash": format!("0x{}", "aa".repeat(32)),
-                    "gasLimit": "0x3938700",
-                    "transactions": []
-                }}),
-            ),
-            _ => (200, json!({ "result": [] })),
-        }
-    })
-    .await;
+async fn at_most_sixteen_requests_run_at_once() {
+    let (url, load) = http_provider(20, |_, _| (200, json!({ "result": [] }))).await;
     let rpc = HttpRpc::new_with_retry_delay(&url, None, 5_000, 0, 1).unwrap();
-    get_logs(&rpc, &filter(), 1, 40, 1).await.unwrap();
-    let load = load.lock().unwrap();
-    assert!(load[1] > 1 && load[1] <= 16, "{} requests at once", load[1]);
-    assert_eq!(load[3], 1, "block downloads at once");
+    get_logs(&rpc, &filter(), 1, 80, 1).await.unwrap();
+    let peak = load.lock().unwrap()[1];
+    assert!(peak > 1 && peak <= 16, "{peak} requests at once");
+}
+
+/// dRPC delivers compressed logs about six times faster. The byte limit applies to the
+/// decompressed size, so a small compressed body cannot expand without bound.
+#[tokio::test]
+async fn compressed_responses_are_read_and_still_limited_by_their_real_size() {
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write;
+    for (padding, accepted) in [(100usize, true), (64 * 1024 * 1024, false)] {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "result": "0".repeat(padding)}).to_string();
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(body.as_bytes()).unwrap();
+        let packed = encoder.finish().unwrap();
+        assert!(packed.len() < 100_000);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 4096];
+            let count = stream.read(&mut buffer).await.unwrap();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                packed.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(&packed).await;
+            String::from_utf8_lossy(&buffer[..count]).to_ascii_lowercase()
+        });
+        let rpc = HttpRpc::new_with_retry_delay(&url, None, 5_000, 0, 1).unwrap();
+        let result = rpc.request("eth_chainId", json!([])).await;
+        assert!(server.await.unwrap().contains("accept-encoding: gzip"));
+        if accepted {
+            assert_eq!(result.unwrap().as_str().unwrap().len(), padding);
+        } else {
+            assert!(matches!(result, Err(RpcError::ResponseTooLarge { .. })));
+        }
+    }
 }

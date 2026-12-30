@@ -330,7 +330,7 @@ pub const DEFAULT_JOB_TTL_SECONDS: u64 = 9_000;
 /// settlement run would terminate the worker while it is still computing.
 pub fn job_ttl_seconds(configured: Option<&str>) -> Result<u64, String> {
     // Parent timeout plus the machine's own service timeout margin.
-    const SHORTEST: u64 = 8_400;
+    const SHORTEST: u64 = 9_000;
     let seconds = configured
         .map(str::parse::<u64>)
         .transpose()

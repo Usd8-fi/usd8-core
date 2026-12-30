@@ -1,15 +1,18 @@
 use async_trait::async_trait;
+use num_bigint::BigUint;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Barrier;
 use usd8_settlement::Address;
 use usd8_settlement::chain::{
-    assert_anchors_unchanged, assert_contract_code_at, chain_id, erc20_transfers_for_accounts,
+    assert_anchors_unchanged, assert_contract_code_at, chain_id, erc20_balance_history,
     finalized_settlement_anchors,
 };
 use usd8_settlement::rpc::{Rpc, RpcError, RpcMetrics};
+
+mod support;
 
 #[derive(Clone)]
 struct BlockRpc {
@@ -154,6 +157,9 @@ struct OverlapRpc {
 #[async_trait]
 impl Rpc for OverlapRpc {
     async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        if method == "eth_call" {
+            return support::dispatch(&params, |_| Ok(json!(format!("0x{:064x}", 7))));
+        }
         assert_eq!(method, "eth_getLogs");
         let topics = params[0]["topics"].as_array().unwrap();
         let options = topics
@@ -181,27 +187,21 @@ impl Rpc for OverlapRpc {
 #[tokio::test]
 async fn account_transfer_filters_overlap_within_every_batch() {
     let rpc = OverlapRpc::default();
-    let accounts = (1..=65)
-        .map(|value| Address::from_bytes([value; 20]))
-        .collect::<BTreeSet<_>>();
+    let start = (1..=65)
+        .map(|value| (Address::from_bytes([value; 20]), BigUint::from(7u8)))
+        .collect::<BTreeMap<_, _>>();
 
-    let (transfers, metrics) = tokio::time::timeout(
+    let history = tokio::time::timeout(
         Duration::from_secs(1),
-        erc20_transfers_for_accounts(
-            &rpc,
-            Address::from_bytes([0x80; 20]),
-            &accounts,
-            1,
-            1,
-            1_000,
-        ),
+        erc20_balance_history(&rpc, Address::from_bytes([0x80; 20]), &start, 0, 1, 1_000),
     )
     .await
     .expect("outgoing and incoming filters did not overlap")
     .unwrap();
 
-    assert!(transfers.is_empty());
-    assert_eq!(metrics.requests, 4);
+    assert_eq!(history.balances.len(), 65);
+    assert!(history.balances.values().all(Vec::is_empty));
+    assert_eq!(history.metrics.requests, 4);
     assert_eq!(
         rpc.batches
             .lock()

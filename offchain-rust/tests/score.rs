@@ -207,10 +207,14 @@ fn rpc() -> ScoreRpc {
     ];
     let balances = [
         ((ALICE.to_ascii_lowercase(), 2), 100),
+        ((ALICE.to_ascii_lowercase(), 5), 60),
         ((ALICE.to_ascii_lowercase(), 6), 60),
+        ((ALICE.to_ascii_lowercase(), 8), 70),
         ((ALICE.to_ascii_lowercase(), 10), 70),
         ((BOB.to_ascii_lowercase(), 2), 0),
+        ((BOB.to_ascii_lowercase(), 5), 40),
         ((BOB.to_ascii_lowercase(), 6), 40),
+        ((BOB.to_ascii_lowercase(), 8), 30),
         ((BOB.to_ascii_lowercase(), 10), 30),
     ]
     .into_iter()
@@ -257,6 +261,9 @@ async fn ephemeral_bulk_matches_raw_for_multiple_users_and_historical_rate_segme
     )
     .await
     .unwrap();
+    // The first scoring segment starts at block 2. Seed that block's balances, then
+    // replay blocks 3..=10 in three bounded slices; block-1 history is irrelevant.
+    assert_eq!(rpc.global_log_queries.load(Ordering::Relaxed), 6);
     for user in [ka(ALICE), ka(BOB)] {
         let (raw, _) = earned_score_of(rpc.as_ref(), &cfg().scored_tokens, user, 10, 1_000)
             .await
@@ -274,9 +281,6 @@ async fn ephemeral_bulk_matches_raw_for_multiple_users_and_historical_rate_segme
     assert_eq!(bulk.metadata.tracked_accounts, 2);
     assert_eq!(bulk.metadata.indexed_tokens, 1);
     assert_eq!(bulk.metadata.indexed_transfers, 2);
-    // The first scoring segment starts at block 2. Seed that block's balances, then
-    // replay blocks 3..=10 in three bounded slices; block-1 history is irrelevant.
-    assert_eq!(rpc.global_log_queries.load(Ordering::Relaxed), 6);
 }
 
 #[tokio::test]

@@ -2,12 +2,15 @@
 //! incident ready to settle, at mainnet-like block heights and response sizes. Nothing here
 //! talks to a real network.
 //!
-//! cargo run --release --example attack_chain -- PORT CLAIMS LATENCY_MS [FAKE] [JUNK] [GAS_LIMIT]
+//! cargo run --release --example attack_chain -- PORT CLAIMS LATENCY_MS [FAKE] [BLOCKS] [TARGET] [MOVING]
 //!
 //! CLAIMS     claimants, each holding the insured token, two scored tokens and one booster
 //!            that was already in the wallet before the holding window
-//! FAKE       zero-value scored-token transfers to the first claimant, all in one block
-//! JUNK       empty events from an unrelated contract in that same block
+//! FAKE       zero-value transfers from the first claimant to itself in every stuffed block
+//! BLOCKS     how many consecutive blocks are stuffed (default 1)
+//! TARGET     whose history is stuffed: 0 the insured token, 1 a scored token, 2 the booster
+//! MOVING     1: every claimant's balance also changes in every stuffed block. Worst case for
+//!            memory. Needs FAKE above 20,000 and an even number of BLOCKS
 //!
 //! Like paid dRPC, `eth_getLogs` refuses more than 20,000 results. Then run:
 //!
@@ -19,6 +22,7 @@ use alloy_sol_types::{SolCall, SolEvent};
 use num_bigint::BigUint;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,7 +44,6 @@ const FEED: u64 = 0x7000;
 const ORACLE: u64 = 0x7001;
 const BOOSTER: u64 = 0x8000;
 const ATTACKER: u64 = 0x9000;
-const JUNK: u64 = 0x9001;
 const CLAIMANT: u64 = 0x10_0000;
 
 const SCORING_START: u64 = 26_211_065;
@@ -48,10 +51,9 @@ const REFERENCE: u64 = 26_700_000;
 const OPEN: u64 = 26_701_000;
 const DEADLINE: u64 = 26_722_600; // three days of 12 s blocks after opening
 const HEAD: u64 = 26_723_000;
-const STUFFED: u64 = 26_400_123;
 const HOLDING: u64 = 50_400;
 const WAD: u128 = 1_000_000_000_000_000_000;
-const RESULT_LIMIT: usize = 20_000;
+const RESULT_LIMIT: u64 = 20_000;
 
 fn evm(value: u64) -> Evm {
     Evm::left_padding_from(&value.to_be_bytes())
@@ -130,17 +132,18 @@ fn transaction_hash(block: u64, transaction: u64) -> String {
 
 struct Chain {
     claims: u64,
-    gas_limit: u64,
     logs: Vec<Log>,
-    receipts: String,
-    transactions: u64,
+    fake: u64,
+    stuffed: Range<u64>,
+    target: u64,
+    moving: bool,
     claim_set: [u8; 32],
     calls: AtomicU64,
     traffic: Mutex<(u64, usize)>,
 }
 
 impl Chain {
-    fn new(claims: u64, fake: u64, junk: u64, gas_limit: u64) -> Self {
+    fn new(claims: u64, fake: u64, blocks: u64, target: u64, moving: bool) -> Self {
         let mut logs = Vec::new();
         let mut events = Vec::new();
         for claim in 0..claims {
@@ -201,77 +204,25 @@ impl Chain {
                 log_index: 0,
             });
         }
-        // About 2,700 gas per fake transfer and 400 per empty event; 16.7M gas per transaction.
-        let mut index = 0;
-        let mut transactions = 0;
-        for (count, per_transaction, address) in [(fake, 6_000, SCORED[0]), (junk, 40_000, JUNK)] {
-            for position in 0..count {
-                let transaction = transactions + position / per_transaction;
-                logs.push(if address == JUNK {
-                    Log {
-                        address,
-                        topics: vec![],
-                        data: "0x".to_owned(),
-                        block: STUFFED,
-                        transaction,
-                        index,
-                    }
-                } else {
-                    log(
-                        address,
-                        &IERC20::Transfer {
-                            from: evm(ATTACKER),
-                            to: evm(CLAIMANT),
-                            value: U256::ZERO,
-                        },
-                        STUFFED,
-                        transaction,
-                        index,
-                    )
-                });
-                index += 1;
-            }
-            transactions += count.div_ceil(per_transaction);
-        }
         logs.sort_by_key(|log| (log.block, log.index));
 
-        let mut receipts = String::from("[");
-        for transaction in 0..transactions {
-            if transaction > 0 {
-                receipts.push(',');
-            }
-            write!(
-                receipts,
-                r#"{{"type":"0x2","status":"0x1","cumulativeGasUsed":"0xfeed00","logsBloom":"0x{}","transactionHash":"{}","transactionIndex":"0x{transaction:x}","blockHash":"{}","blockNumber":"0x{STUFFED:x}","gasUsed":"0xfeed00","logs":["#,
-                "ff".repeat(256),
-                transaction_hash(STUFFED, transaction),
-                block_hash(STUFFED),
-            )
-            .unwrap();
-            let mut first = true;
-            for log in logs
-                .iter()
-                .filter(|log| log.block == STUFFED && log.transaction == transaction)
-            {
-                if !first {
-                    receipts.push(',');
-                }
-                first = false;
-                log.write(&mut receipts);
-            }
-            receipts.push_str("]}");
-        }
-        receipts.push(']');
+        // Scores are read up to the start of the holding window, holdings inside it.
+        let end = if target == 1 {
+            REFERENCE - HOLDING
+        } else {
+            REFERENCE
+        };
         let claim_set = hex::decode(&claim_set_hash(&events).unwrap()[2..])
             .unwrap()
             .try_into()
             .unwrap();
         Self {
             claims,
-            gas_limit,
             logs,
-            receipts,
-            transactions,
+            fake,
+            stuffed: end - blocks..end,
+            target: [INSURED, SCORED[0], BOOSTER][target as usize],
+            moving,
             claim_set,
             calls: AtomicU64::new(0),
             traffic: Mutex::new((0, 0)),
@@ -284,24 +235,14 @@ impl Chain {
             "eth_getCode" => json!("0x01").to_string(),
             "eth_getBlockByNumber" => {
                 let block = number(&params[0]);
-                let transactions = if block == STUFFED {
-                    (0..self.transactions)
-                        .map(|index| transaction_hash(block, index))
-                        .collect()
-                } else {
-                    vec![]
-                };
                 json!({
                     "number": format!("0x{block:x}"),
                     "timestamp": format!("0x{:x}", timestamp(block)),
                     "hash": block_hash(block),
-                    "gasLimit": format!("0x{:x}", self.gas_limit),
-                    "transactions": transactions,
                 })
                 .to_string()
             }
-            "eth_getBlockReceipts" if number(&params[0]) == STUFFED => self.receipts.clone(),
-            "eth_getBlockReceipts" => "[]".to_owned(),
+            "eth_blockNumber" => json!(format!("0x{HEAD:x}")).to_string(),
             "eth_getLogs" => self.logs(&params[0])?,
             "eth_call" => {
                 let input = hex::decode(&params[0]["data"].as_str().unwrap()[2..]).unwrap();
@@ -328,6 +269,33 @@ impl Chain {
         })
     }
 
+    /// The fake logs of one stuffed block, made up when asked for: thousands of such blocks
+    /// would not fit in memory.
+    fn fake_logs(&self, block: u64) -> impl Iterator<Item = Log> {
+        let (target, user) = (self.target, evm(CLAIMANT));
+        (0..self.fake).map(move |index| {
+            // Far above the real logs of the block.
+            let index = 1_000_000 + index;
+            if target == BOOSTER {
+                let event = IERC1155::TransferSingle {
+                    operator: user,
+                    from: user,
+                    to: user,
+                    id: U256::from(1),
+                    value: U256::ZERO,
+                };
+                log(target, &event, block, index, index)
+            } else {
+                let event = IERC20::Transfer {
+                    from: user,
+                    to: user,
+                    value: U256::ZERO,
+                };
+                log(target, &event, block, index, index)
+            }
+        })
+    }
+
     fn logs(&self, filter: &Value) -> Result<String, (i64, String)> {
         let (from, to) = (number(&filter["fromBlock"]), number(&filter["toBlock"]));
         let address = low(Evm::from_str(filter["address"].as_str().unwrap()).unwrap());
@@ -349,32 +317,47 @@ impl Chain {
                 })
             })
             .collect::<Vec<_>>();
-        let start = self.logs.partition_point(|log| log.block < from);
-        let mut out = String::from("[");
-        let mut count = 0;
-        for log in self.logs[start..].iter().take_while(|log| log.block <= to) {
-            if log.address != address
-                || !wanted.iter().enumerate().all(|(index, options)| {
+        let matches = |log: &Log| {
+            log.address == address
+                && wanted.iter().enumerate().all(|(index, options)| {
                     options.as_ref().is_none_or(|options| {
                         log.topics
                             .get(index)
                             .is_some_and(|topic| options.contains(topic))
                     })
                 })
-            {
-                continue;
-            }
-            count += 1;
-            if count > RESULT_LIMIT {
-                return Err((
-                    -32_602,
-                    "query returns too many logs, narrow your filter: 20000".to_owned(),
-                ));
-            }
-            if count > 1 {
-                out.push(',');
-            }
+        };
+        let stuffed = self.stuffed.start.max(from)..self.stuffed.end.min(to + 1);
+        let everyone = self.moving && address == self.target;
+        let stuffed = if everyone || self.fake_logs(0).next().is_some_and(|log| matches(&log)) {
+            stuffed
+        } else {
+            0..0
+        };
+        let start = self.logs.partition_point(|log| log.block < from);
+        let real = self.logs[start..]
+            .iter()
+            .take_while(|log| log.block <= to)
+            .filter(|log| matches(log))
+            .collect::<Vec<_>>();
+        let blocks = stuffed.end.saturating_sub(stuffed.start);
+        if real.len() as u64 + blocks * self.fake > RESULT_LIMIT {
+            return Err((
+                -32_602,
+                "query returns too many logs, narrow your filter: 20000".to_owned(),
+            ));
+        }
+        let mut out = String::from("[");
+        for log in real {
             log.write(&mut out);
+            out.push(',');
+        }
+        for log in stuffed.flat_map(|block| self.fake_logs(block)) {
+            log.write(&mut out);
+            out.push(',');
+        }
+        if out.len() > 1 {
+            out.pop();
         }
         out.push(']');
         Ok(out)
@@ -389,12 +372,20 @@ impl Chain {
                 }
             };
         }
+        // One unit leaves in every other stuffed block and returns in the next.
+        let moved = self.moving
+            && to == self.target
+            && self.stuffed.contains(&block)
+            && (block - self.stuffed.start).is_multiple_of(2);
         if to == BOOSTER {
             // Every wallet held its booster long before the window.
             let call = IERC1155::balanceOfCall::abi_decode(input).unwrap();
             let claim = low(call.account) - CLAIMANT;
             let away = claim % 3 == 1 && (REFERENCE - 29_000..REFERENCE - 28_000).contains(&block);
-            reply!(IERC1155::balanceOfCall, U256::from(u8::from(!away)));
+            reply!(
+                IERC1155::balanceOfCall,
+                U256::from(u8::from(!away && !moved))
+            );
         }
         if selector == IERC20::balanceOfCall::SELECTOR {
             let account = low(IERC20::balanceOfCall::abi_decode(input).unwrap().account);
@@ -407,7 +398,9 @@ impl Chain {
             } else {
                 0
             };
-            return IERC20::balanceOfCall::abi_encode_returns(&U256::from(balance));
+            return IERC20::balanceOfCall::abi_encode_returns(&U256::from(
+                balance - u128::from(moved),
+            ));
         }
         reply!(
             IERC20::decimalsCall,
@@ -522,14 +515,14 @@ async fn main() {
     let chain = Arc::new(Chain::new(
         argument(1, 1),
         argument(3, 0),
-        argument(4, 0),
-        argument(5, 60_000_000),
+        argument(4, 1),
+        argument(5, 1),
+        argument(6, 0) == 1,
     ));
     let listener = TcpListener::bind(("127.0.0.1", port as u16)).await.unwrap();
     println!(
-        "ready: {} claims, stuffed block receipts {} bytes",
-        chain.claims,
-        chain.receipts.len()
+        "ready: {} claims, {} fake transfers in each block of {:?}",
+        chain.claims, chain.fake, chain.stuffed
     );
     loop {
         let (mut stream, _) = listener.accept().await.unwrap();

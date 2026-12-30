@@ -31,8 +31,8 @@ fn request_timeouts_are_kind_specific_and_bounded() {
     assert!(parent_timeout_seconds(&settlement) < minutes * 60);
     assert!(minutes * 60 < job_ttl_seconds(None).unwrap());
     assert_eq!(job_ttl_seconds(None), Ok(9_000));
-    assert_eq!(job_ttl_seconds(Some("8400")), Ok(8_400));
-    for bad in ["1800", "8399", "86401", "", "2h"] {
+    assert_eq!(job_ttl_seconds(Some("86400")), Ok(86_400));
+    for bad in ["1800", "8999", "86401", "", "2h"] {
         assert!(job_ttl_seconds(Some(bad)).is_err(), "{bad}");
     }
 }

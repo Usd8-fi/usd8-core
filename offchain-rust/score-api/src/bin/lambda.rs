@@ -17,11 +17,14 @@ use usd8_settlement::chain::{
     ChainError, assert_contract_code_at, block_at_or_before_timestamp, block_by_number,
     finalized_block,
 };
-use usd8_settlement::rpc::{HttpRpc, RpcError};
+use usd8_settlement::rpc::{HttpRpc, LimitedRpc, Rpc, RpcError};
 
 const MAX_CHECKPOINT_BYTES: usize = 128 * 1024;
 // Account score rows are permanent: writes REMOVE any legacy `expiresAt`, so the
 // table TTL only ever deletes short-lived work-budget rows.
+/// Many times what a normal score needs. Anyone can fill blocks with transfers to their own
+/// account and then ask for its score; this bounds what that costs us at the RPC provider.
+const MAX_REQUESTS_PER_SCORE: u64 = 5_000;
 const SCORE_LIST_CACHE_SECONDS: u64 = 300;
 const MAX_SCORE_LIST_PAGES: usize = 200;
 const DAILY_EPOCH_SECONDS: u64 = 24 * 60 * 60;
@@ -444,8 +447,8 @@ fn legacy_chain_id(networks: &BTreeMap<u64, RuntimeNetwork>) -> Option<u64> {
 
 /// Whether the Registry had bytecode at `block`. Missing code is an answer, not an error;
 /// every other RPC failure still propagates.
-async fn registry_existed_at(
-    rpc: &HttpRpc,
+async fn registry_existed_at<R: Rpc + ?Sized>(
+    rpc: &R,
     registry: Address,
     block: u64,
 ) -> Result<bool, ChainError> {
@@ -944,6 +947,9 @@ fn stale_checkpoint(error: &IncrementalScoreError) -> bool {
             | IncrementalScoreError::CursorRollback
             | IncrementalScoreError::CheckpointIdentity
             | IncrementalScoreError::CheckpointBlockHash
+            | IncrementalScoreError::Chain(
+                ChainError::ReplayUnderflow { .. } | ChainError::BalanceReplayMismatch { .. }
+            )
     )
 }
 
@@ -984,6 +990,7 @@ async fn compute_with_rpc(
     force_refresh: bool,
     stored: Option<&StoredCheckpoint>,
 ) -> Result<Option<(CachedInsuranceScoreSnapshot, UserCheckpoint)>, Error> {
+    let rpc = &LimitedRpc::new(rpc, MAX_REQUESTS_PER_SCORE);
     let finalized = finalized_block(rpc).await?;
     if completed_utc_epoch(finalized.timestamp) != Some(epoch) {
         return Ok(None);

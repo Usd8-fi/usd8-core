@@ -664,6 +664,49 @@ async fn settlement_aggregate_faults_abort_without_artifact_or_fallback() {
     }
 }
 
+/// Loses the claim events of the first `losses` queries for them, as a faulty provider would.
+struct LosingRpc {
+    inner: EngineRpc,
+    losses: Mutex<u64>,
+}
+
+#[async_trait]
+impl Rpc for LosingRpc {
+    async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        if method == "eth_getLogs" && params[0]["address"] == DEFI {
+            let mut losses = self.losses.lock().unwrap();
+            if *losses > 0 {
+                *losses -= 1;
+                return Ok(json!([]));
+            }
+        }
+        self.inner.request(method, params).await
+    }
+
+    fn metrics(&self) -> RpcMetrics {
+        self.inner.metrics()
+    }
+}
+
+#[tokio::test]
+async fn lost_claim_events_are_read_once_more_then_stop_the_settlement() {
+    let (complete, config) = fixture();
+    let expected = build_settlement(Arc::new(complete), &config, 7u8.into(), ScoreMode::Raw)
+        .await
+        .unwrap();
+    // One read asks for registrations, then for cancellations.
+    for (losses, settles) in [(1, true), (2, true), (3, false), (4, false)] {
+        let (inner, config) = fixture();
+        let losses = Mutex::new(losses);
+        let rpc = Arc::new(LosingRpc { inner, losses });
+        let run = build_settlement(rpc, &config, 7u8.into(), ScoreMode::Raw).await;
+        assert_eq!(run.is_ok(), settles);
+        if let Ok(run) = run {
+            assert_eq!(run.output.root, expected.output.root);
+        }
+    }
+}
+
 #[tokio::test]
 async fn engine_batches_spent_scores_for_all_claimants() {
     let (mut rpc, config) = fixture();

@@ -3,13 +3,14 @@ use alloy_sol_types::{SolCall, SolEvent};
 use async_trait::async_trait;
 use num_bigint::BigUint;
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use usd8_settlement::Address;
 use usd8_settlement::abi::{IDefiInsurance, IERC20, IERC1155};
 use usd8_settlement::chain::{
-    ChainError, min_balance_over, min_balances_over, min_erc1155_balances_over, read_input_events,
+    ChainError, erc20_balance_history, min_balances_over, min_erc1155_balances_over,
+    read_input_events,
 };
 use usd8_settlement::rpc::{Rpc, RpcError, RpcMetrics};
 
@@ -282,17 +283,17 @@ async fn erc20_minimum_nets_self_transfer_and_reconciles_endpoint() {
             2,
         ),
     ];
-    let (minimum, metrics) = min_balance_over(
+    let (minimums, metrics) = min_balances_over(
         &rpc(logs, &[((TOKEN, 10), 100), ((TOKEN, 13), 90)]),
         ka(TOKEN),
-        ka(USER),
+        &BTreeSet::from([ka(USER)]),
         10,
         13,
         1000,
     )
     .await
     .unwrap();
-    assert_eq!(minimum, BigUint::from(80u8));
+    assert_eq!(minimums[&ka(USER)], BigUint::from(80u8));
     assert_eq!(metrics.requests, 2);
 }
 
@@ -308,10 +309,10 @@ async fn erc20_endpoint_mismatch_fails_closed() {
         11,
         0,
     )];
-    let error = min_balance_over(
+    let error = min_balances_over(
         &rpc(logs, &[((TOKEN, 10), 100), ((TOKEN, 11), 81)]),
         ka(TOKEN),
-        ka(USER),
+        &BTreeSet::from([ka(USER)]),
         10,
         11,
         1000,
@@ -591,4 +592,274 @@ async fn silently_dropped_logs_are_rescanned_once_then_fail_closed() {
         ChainError::BalanceReplayMismatch { .. } | ChainError::ReplayUnderflow { .. }
     ));
     assert_eq!(rpc.log_calls.lock().unwrap().len(), 1 + 51);
+}
+
+/// A token whose transfers and balances agree. Log queries that touch a `hidden` block are
+/// refused, as a provider does when a block holds more logs than it returns.
+#[derive(Default)]
+struct LedgerRpc {
+    booster: bool,
+    /// Every balance by the block that set it.
+    balances: BTreeMap<Address, BTreeMap<u64, u64>>,
+    transfers: Vec<(u64, Address, Address, u64)>,
+    hidden: BTreeSet<u64>,
+    /// Refuse only the outgoing transfers of a hidden block.
+    outgoing_only: bool,
+    /// Whether JSON-RPC batches work: never, for the first half of the blocks, or always.
+    batches: u64,
+    last: u64,
+    balance_blocks: Mutex<BTreeSet<u64>>,
+}
+
+impl LedgerRpc {
+    fn balance(&self, account: Address, block: u64) -> u64 {
+        let balances = self.balances.get(&account);
+        balances
+            .and_then(|balances| balances.range(..=block).next_back())
+            .map_or(0, |(_, balance)| *balance)
+    }
+
+    /// Transfers must be added in chain order.
+    fn transfer(&mut self, block: u64, from: Address, to: Address, value: u64) {
+        let left = self.balance(from, block) - value;
+        self.balances.entry(from).or_default().insert(block, left);
+        let total = self.balance(to, block) + value;
+        self.balances.entry(to).or_default().insert(block, total);
+        self.transfers.push((block, from, to, value));
+    }
+}
+
+#[async_trait]
+impl Rpc for LedgerRpc {
+    async fn batch_request(
+        &self,
+        method: &str,
+        params: Vec<Value>,
+    ) -> Result<Vec<Value>, RpcError> {
+        let block = u64::from_str_radix(&params[0][1].as_str().unwrap()[2..], 16).unwrap();
+        if self.batches == 0 || (self.batches == 1 && block > self.last / 2) {
+            return Err(RpcError::JsonRpc {
+                code: -32_000,
+                message: "batch member failed".to_owned(),
+            });
+        }
+        let mut answers = Vec::new();
+        for params in params {
+            answers.push(self.request(method, params).await?);
+        }
+        Ok(answers)
+    }
+
+    async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let number = |value: &Value| {
+            u64::from_str_radix(value.as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
+        };
+        if method == "eth_call" {
+            return support::dispatch(&params, |params| {
+                let data = hex::decode(&params[0]["data"].as_str().unwrap()[2..]).unwrap();
+                let account = if self.booster {
+                    IERC1155::balanceOfCall::abi_decode(&data).unwrap().account
+                } else {
+                    IERC20::balanceOfCall::abi_decode(&data).unwrap().account
+                };
+                let block = number(&params[1]);
+                self.balance_blocks.lock().unwrap().insert(block);
+                let balance = self.balance(ka(&format!("{account:#x}")), block);
+                Ok(json!(format!("0x{balance:064x}")))
+            });
+        }
+        assert_eq!(method, "eth_getLogs");
+        let range = number(&params[0]["fromBlock"])..=number(&params[0]["toBlock"]);
+        let topics = params[0]["topics"].as_array().unwrap();
+        let served = self.outgoing_only && topics[1].is_null();
+        if !served && self.hidden.range(range.clone()).next().is_some() {
+            return Err(RpcError::JsonRpc {
+                code: -32_602,
+                message: "query returns too many logs, narrow your filter: 20000".to_owned(),
+            });
+        }
+        Ok(self
+            .transfers
+            .iter()
+            .enumerate()
+            .filter(|(_, (block, ..))| range.contains(block))
+            .map(|(index, (block, from, to, value))| {
+                let (from, to) = (aa(&from.to_string()), aa(&to.to_string()));
+                let value = U256::from(*value);
+                if self.booster {
+                    let event = IERC1155::TransferSingle {
+                        operator: from,
+                        from,
+                        to,
+                        id: U256::from(1),
+                        value,
+                    };
+                    event_log(BOOSTER, &event, *block, index as u64)
+                } else {
+                    let event = IERC20::Transfer { from, to, value };
+                    event_log(TOKEN, &event, *block, index as u64)
+                }
+            })
+            .filter(|log| {
+                topics
+                    .iter()
+                    .enumerate()
+                    .all(|(index, wanted)| topic_matches(wanted, &log["topics"][index]))
+            })
+            .collect())
+    }
+
+    fn metrics(&self) -> RpcMetrics {
+        RpcMetrics::default()
+    }
+}
+
+fn random(state: &mut u64, below: u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state % below
+}
+
+/// Whatever blocks the provider refuses, the lowest balances and the score are those of a
+/// plain block-by-block count.
+#[tokio::test]
+async fn hidden_blocks_never_change_the_result() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    for round in 0..40 {
+        // Spread out, a history has ranges both above and below the 1,000 blocks at which
+        // the reader turns to balances.
+        let (holders, spread) = [(80, 1), (80, 1), (4, 40)][round % 3];
+        let holders = 1 + random(&mut seed, holders);
+        let last = (20 + random(&mut seed, 200)) * spread;
+        let accounts = (0..holders).map(holder).collect::<BTreeSet<_>>();
+        let mut rpc = LedgerRpc {
+            booster: round % 4 == 0,
+            balances: (0..holders + 5)
+                .map(|index| (holder(index), [(0, random(&mut seed, 50))].into()))
+                .collect(),
+            batches: random(&mut seed, 3),
+            last,
+            ..LedgerRpc::default()
+        };
+        let mut block = 0;
+        while block <= last {
+            // Holders 0..holders are tracked, the next five are strangers.
+            let from = holder(random(&mut seed, holders + 5));
+            let to = holder(random(&mut seed, holders + 5));
+            let value = random(&mut seed, rpc.balance(from, last) + 1);
+            rpc.transfer(block, from, to, value);
+            block += random(&mut seed, 3 * spread);
+        }
+        let hidden = random(&mut seed, 1 + last / spread);
+        rpc.hidden = (0..hidden).map(|_| 1 + random(&mut seed, last)).collect();
+
+        let first = random(&mut seed, 10);
+        let range = [64, 1_500, 100_000][round % 5 % 3];
+        let changed = rpc
+            .transfers
+            .iter()
+            .map(|(block, ..)| *block)
+            .filter(|block| (first + 1..=last).contains(block))
+            .collect::<BTreeSet<_>>();
+        let balance = |account, block| BigUint::from(rpc.balance(account, block));
+        let expected = accounts
+            .iter()
+            .map(|account| {
+                let blocks = changed.iter().copied().chain([first]);
+                (
+                    *account,
+                    blocks.map(|block| balance(*account, block)).min().unwrap(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let (minimums, _) = if rpc.booster {
+            let id = BigUint::from(1u8);
+            min_erc1155_balances_over(&rpc, ka(BOOSTER), &accounts, &id, first, last, range).await
+        } else {
+            min_balances_over(&rpc, ka(TOKEN), &accounts, first, last, range).await
+        }
+        .unwrap();
+        assert_eq!(minimums, expected, "round {round}");
+
+        if !rpc.booster {
+            let start = accounts
+                .iter()
+                .map(|account| (*account, balance(*account, first)))
+                .collect();
+            let history = erc20_balance_history(&rpc, ka(TOKEN), &start, first, last, range)
+                .await
+                .unwrap();
+            for account in &accounts {
+                let expected = changed
+                    .iter()
+                    .map(|block| (*block, balance(*account, *block)))
+                    .filter(|(block, after)| *after != balance(*account, block - 1))
+                    .collect::<Vec<_>>();
+                assert_eq!(history.balances[account], expected, "round {round}");
+            }
+        }
+    }
+}
+
+/// Only what is left at the end of a block counts, for stuffed and for normal blocks.
+#[tokio::test]
+async fn a_dip_inside_one_block_does_not_count_and_a_dip_across_blocks_does() {
+    let (user, other) = (ka(USER), ka(OTHER));
+    for hidden in [BTreeSet::new(), BTreeSet::from([12, 14])] {
+        for (transfers, expected) in [
+            (vec![(12, user, other, 100), (12, other, user, 100)], 100u8),
+            (vec![(13, user, other, 30), (14, other, user, 30)], 70),
+        ] {
+            let mut rpc = LedgerRpc {
+                balances: [(user, [(0, 100)].into())].into(),
+                hidden: hidden.clone(),
+                batches: 2,
+                last: 20,
+                ..LedgerRpc::default()
+            };
+            for (block, from, to, value) in transfers {
+                rpc.transfer(block, from, to, value);
+            }
+            let accounts = BTreeSet::from([user, other]);
+            let (minimums, _) = min_balances_over(&rpc, ka(TOKEN), &accounts, 10, 20, 1_000)
+                .await
+                .unwrap();
+            assert_eq!(minimums[&user], expected.into());
+            assert_eq!(minimums[&other], 0u8.into());
+            // Without a refusal, balances are read at both ends only.
+            let blocks = rpc.balance_blocks.lock().unwrap();
+            let between = if hidden.is_empty() { 0 } else { 9 };
+            assert_eq!(blocks.len(), 2 + between);
+        }
+    }
+}
+
+/// Around a refused block the balances count, not whatever part of the logs did arrive.
+#[tokio::test]
+async fn balances_replace_the_logs_of_unread_blocks_and_only_of_those() {
+    let (user, other) = (ka(USER), ka(OTHER));
+    // The 10,000 blocks from 11 are split into ranges of 1,000: 1,011 to 2,010 and 5,011 to
+    // 6,010 are read as balances, everything else from logs.
+    let mut rpc = LedgerRpc {
+        balances: [(user, [(0, 100)].into()), (other, [(0, 40)].into())].into(),
+        hidden: BTreeSet::from([1_500, 5_500]),
+        outgoing_only: true,
+        batches: 2,
+        ..LedgerRpc::default()
+    };
+    // In and out again: only the incoming half of it is in the logs.
+    rpc.transfer(1_700, other, user, 40);
+    rpc.transfer(1_700, user, other, 40);
+    // Out in a block read from logs, back in the first block read as a balance again.
+    rpc.transfer(2_500, user, other, 30);
+    rpc.transfer(5_011, other, user, 30);
+    let start = [(user, 100u8.into()), (other, 40u8.into())].into();
+    let history = erc20_balance_history(&rpc, ka(TOKEN), &start, 10, 10_010, 100_000)
+        .await
+        .unwrap();
+    let expected = |left: u8, back: u8| vec![(2_500, left.into()), (5_011, back.into())];
+    assert_eq!(history.balances[&user], expected(70, 100));
+    assert_eq!(history.balances[&other], expected(70, 40));
+    assert_eq!(rpc.balance_blocks.lock().unwrap().len(), 2_000 + 1);
 }

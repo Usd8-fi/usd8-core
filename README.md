@@ -220,7 +220,7 @@ To be eligible, you must have:
 - **held the insured token continuously** for about 7 days before the incident's reference block, the last block before the price drop;
 - **insurance score** earned by that same cutoff, minus any score you've already spent.
 
-Only the smaller of what you locked up and the lowest balance you held during those 7 days counts.
+Only the smaller of what you locked up and the lowest balance you held during those 7 days counts. Balances are measured at the end of each block.
 
 Your loss is priced using:
 

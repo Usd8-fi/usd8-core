@@ -502,8 +502,7 @@ async fn prepare_settlement(
             drpc_key.as_deref(),
             options.timeout_ms.unwrap_or(60_000),
         )
-        .map_err(|error| fatal(error.to_string()))?
-        .with_settlement_limits(),
+        .map_err(|error| fatal(error.to_string()))?,
     );
     let score_mode = if options.bulk_score {
         ScoreMode::Bulk

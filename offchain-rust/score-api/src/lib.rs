@@ -3,17 +3,17 @@ pub mod pool_history;
 use num_bigint::BigUint;
 use num_traits::Zero;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use thiserror::Error;
 use usd8_score_core::{
-    AccountScoreState, RatePoint, SCORE_SCALE, ScoreCoreError, advance_account, apply_transfer,
-    gross_score, projected_numerator, validate_rates,
+    AccountScoreState, RatePoint, SCORE_SCALE, ScoreCoreError, advance_account, gross_score,
+    projected_numerator, validate_rates,
 };
 use usd8_settlement::Address;
 use usd8_settlement::chain::{
-    BlockAnchor, ChainError, ScoredToken, TokenTransfer, balance_of_at, block_by_number, chain_id,
-    defi_insurance_at, erc20_transfers_for_accounts, finalized_block, score_config_and_spent_at,
+    BlockAnchor, ChainError, ScoredToken, balance_of_at, block_by_number, chain_id,
+    defi_insurance_at, erc20_balance_history, finalized_block, score_config_and_spent_at,
 };
 use usd8_settlement::rpc::{LogMetrics, Rpc};
 use usd8_settlement::score::score_cutoff_block;
@@ -409,11 +409,12 @@ pub fn new_token_checkpoint(
     }
 }
 
+/// Continues a checkpoint with `balances`: the balance at the end of every block that changed
+/// it, in chain order.
 pub fn advance_token_checkpoint(
     checkpoint: &mut TokenCheckpoint,
     scored: &ScoredToken,
-    account: Address,
-    transfers: &[TokenTransfer],
+    balances: &[(u64, BigUint)],
     target_block: u64,
     target_block_hash: String,
 ) -> Result<(), IncrementalScoreError> {
@@ -425,36 +426,14 @@ pub fn advance_token_checkpoint(
     if target_block < cursor {
         return Err(IncrementalScoreError::CursorRollback);
     }
-    let mut previous = None;
-    for transfer in transfers {
-        let order = (transfer.block_number, transfer.log_index);
-        if transfer.block_number <= cursor
-            || transfer.block_number > target_block
-            || previous.is_some_and(|previous| order <= previous)
-        {
+    let mut previous = cursor;
+    for (block, balance) in balances {
+        if *block <= previous || *block > target_block {
             return Err(IncrementalScoreError::InvalidTransferOrder);
         }
-        previous = Some(order);
-        let inflow = if transfer.to == account {
-            transfer.value.clone()
-        } else {
-            BigUint::from(0u8)
-        };
-        let outflow = if transfer.from == account {
-            transfer.value.clone()
-        } else {
-            BigUint::from(0u8)
-        };
-        if inflow != BigUint::from(0u8) || outflow != BigUint::from(0u8) {
-            apply_transfer(
-                &mut state,
-                transfer.block_number,
-                &inflow,
-                &outflow,
-                &scored.rates,
-                scored.decimals,
-            )?;
-        }
+        previous = *block;
+        advance_account(&mut state, *block, &scored.rates, scored.decimals)?;
+        state.balance = balance.clone();
     }
     advance_account(&mut state, target_block, &scored.rates, scored.decimals)?;
     checkpoint.cursor_block = target_block.to_string();
@@ -484,7 +463,7 @@ pub fn token_numerator(
 fn merge_metrics(left: LogMetrics, right: LogMetrics) -> LogMetrics {
     LogMetrics {
         requests: left.requests.saturating_add(right.requests),
-        bisections: left.bisections.saturating_add(right.bisections),
+        splits: left.splits.saturating_add(right.splits),
         errors: left.errors.saturating_add(right.errors),
         elapsed_ms: left.elapsed_ms.saturating_add(right.elapsed_ms),
     }
@@ -520,42 +499,6 @@ fn validate_user_checkpoint(
         return Err(IncrementalScoreError::CheckpointIdentity);
     }
     Ok(())
-}
-
-/// Balance after each block containing a transfer of `account`, replayed from
-/// `start` (the balance before the first transfer). Self-transfers change nothing.
-pub fn balance_events(
-    start: &BigUint,
-    account: Address,
-    transfers: &[TokenTransfer],
-) -> Result<Vec<(u64, BigUint)>, IncrementalScoreError> {
-    let mut balance = start.clone();
-    let mut events: Vec<(u64, BigUint)> = Vec::new();
-    for transfer in transfers {
-        let inflow = if transfer.to == account {
-            transfer.value.clone()
-        } else {
-            BigUint::zero()
-        };
-        let outflow = if transfer.from == account {
-            transfer.value.clone()
-        } else {
-            BigUint::zero()
-        };
-        if inflow.is_zero() && outflow.is_zero() {
-            continue;
-        }
-        balance += inflow;
-        if outflow > balance {
-            return Err(IncrementalScoreError::Malformed("windowBalance"));
-        }
-        balance -= outflow;
-        match events.last_mut() {
-            Some((block, value)) if *block == transfer.block_number => *value = balance.clone(),
-            _ => events.push((transfer.block_number, balance.clone())),
-        }
-    }
-    Ok(events)
 }
 
 fn rate_at(scored: &ScoredToken, block: u64) -> BigUint {
@@ -676,11 +619,9 @@ async fn score_to_block<R: Rpc + ?Sized>(
     let mut metrics = LogMetrics::default();
     let mut advanced = false;
     let mut missed = false;
-    let tracked = BTreeSet::from([account]);
 
     for scored_chunk in scored_tokens.chunks(MAX_PARALLEL_TOKEN_REPLAYS) {
         let replayed = futures_util::future::try_join_all(scored_chunk.iter().map(|scored| {
-            let tracked = &tracked;
             async move {
                 let Some(starting_block) = first_contributing_block(scored, target_block) else {
                     return Ok::<_, IncrementalScoreError>((
@@ -708,37 +649,36 @@ async fn score_to_block<R: Rpc + ?Sized>(
                     new_token_checkpoint(scored, starting_block, balance, hash)
                 };
                 let cursor = checkpoint_cursor(&checkpoint)?;
-                let start_balance = checkpoint_balance(&checkpoint)?;
                 let (transfer_metrics, token_advanced, token_events) = if cursor < target_block {
-                    let (transfers, transfer_metrics) = erc20_transfers_for_accounts(
+                    let start = BTreeMap::from([(account, checkpoint_balance(&checkpoint)?)]);
+                    // Also checks the result against the balance at the target block.
+                    let mut history = erc20_balance_history(
                         rpc,
                         scored.token,
-                        tracked,
-                        cursor + 1,
+                        &start,
+                        cursor,
                         target_block,
                         SCORE_LOG_RANGE,
                     )
                     .await?;
-                    let token_events = balance_events(&start_balance, account, &transfers)?;
+                    let balances = history.balances.remove(&account).unwrap_or_default();
                     advance_token_checkpoint(
                         &mut checkpoint,
                         scored,
-                        account,
-                        &transfers,
+                        &balances,
                         target_block,
                         target_block_hash.to_owned(),
                     )?;
-                    (transfer_metrics, true, token_events)
+                    (history.metrics, true, balances)
                 } else if cursor > target_block {
                     return Err(IncrementalScoreError::CursorRollback);
                 } else {
+                    let actual = balance_of_at(rpc, scored.token, account, target_block).await?;
+                    if checkpoint_balance(&checkpoint)? != actual {
+                        return Err(IncrementalScoreError::Malformed("replayedBalance"));
+                    }
                     (LogMetrics::default(), false, Vec::new())
                 };
-                let actual_balance =
-                    balance_of_at(rpc, scored.token, account, target_block).await?;
-                if checkpoint_balance(&checkpoint)? != actual_balance {
-                    return Err(IncrementalScoreError::Malformed("replayedBalance"));
-                }
                 let token_numerator = token_numerator(&checkpoint, scored, target_block)?;
                 let token = scored.token.to_string();
                 let token_events = token_events

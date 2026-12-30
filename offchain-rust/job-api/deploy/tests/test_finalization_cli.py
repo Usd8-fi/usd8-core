@@ -71,7 +71,7 @@ class FinalizationCliTest(unittest.TestCase):
                    "JANITOR_ROLE": aws["janitorRole"], "INSTANCE_ROLE": aws["instanceRole"],
                    "LAMBDA_POLICY_NAME": aws["lambdaPolicyName"], "JANITOR_POLICY_NAME": aws["janitorPolicyName"],
                    "INSTANCE_POLICY_NAME": aws["instancePolicyName"], "JOB_BUCKET": aws["lambdaEnvironment"]["USD8_JOB_BUCKET"],
-                   "INSTANCE_TYPE": "m6i.2xlarge", "INSTANCE_PROFILE": "USD8TeeInstanceProfile",
+                   "INSTANCE_TYPE": "m6i.xlarge", "INSTANCE_PROFILE": "USD8TeeInstanceProfile",
                    "USD8_EC2_RECONCILIATION_BOUND_SECONDS": "3600",
                    "LAMBDA_TIMEOUT_SECONDS": "30", "JANITOR_TIMEOUT_SECONDS": "60",
                    "SUBNET_ID": "subnet-fffffffffffffffff",
