@@ -27,6 +27,7 @@ JANITOR_POLICY_NAME=${JANITOR_POLICY_NAME:?set JANITOR_POLICY_NAME}
 INSTANCE_ROLE=${INSTANCE_ROLE:?set INSTANCE_ROLE}
 INSTANCE_POLICY_NAME=${INSTANCE_POLICY_NAME:?set INSTANCE_POLICY_NAME}
 JOB_BUCKET=${JOB_BUCKET:?set JOB_BUCKET}
+JOB_API_URL=${JOB_API_URL:?set JOB_API_URL to the jobApiUrl of the lane in lanes.json}
 DEFI_INSURANCE=${DEFI_INSURANCE:?set DEFI_INSURANCE to the Registry-bound module}
 USD8_MAX_ACTIVE_WORKERS=${USD8_MAX_ACTIVE_WORKERS:?set USD8_MAX_ACTIVE_WORKERS}
 USD8_MAX_STARTS_PER_HOUR=${USD8_MAX_STARTS_PER_HOUR:?set USD8_MAX_STARTS_PER_HOUR}
@@ -133,7 +134,7 @@ jq \
   --arg instancePolicyName "$INSTANCE_POLICY_NAME" --arg pcr3 "$PCR3" \
   --arg lambdaRole "$LAMBDA_ROLE" --arg lambdaPolicyName "$LAMBDA_POLICY_NAME" \
   --arg janitorRole "$JANITOR_ROLE" --arg janitorPolicyName "$JANITOR_POLICY_NAME" \
-  --arg jobBucket "$JOB_BUCKET" --arg instanceType "$INSTANCE_TYPE" \
+  --arg jobBucket "$JOB_BUCKET" --arg jobApiUrl "$JOB_API_URL" --arg instanceType "$INSTANCE_TYPE" \
   --arg instanceProfile "$INSTANCE_PROFILE" --arg subnet "$SUBNET_ID" \
   --arg securityGroup "$SECURITY_GROUP_ID" --arg janitorMaxAge "$JANITOR_MAX_AGE_SECONDS" \
   --arg maxActiveWorkers "$USD8_MAX_ACTIVE_WORKERS" --arg maxStartsPerHour "$USD8_MAX_STARTS_PER_HOUR" \
@@ -177,6 +178,7 @@ jq \
         USD8_MAX_ACTIVE_WORKERS: $maxActiveWorkers,
         USD8_MAX_STARTS_PER_HOUR: $maxStartsPerHour,
         USD8_JOB_BUCKET: $jobBucket,
+        USD8_JOB_API_URL: $jobApiUrl,
         USD8_TEE_AMI_ID: $ami,
         USD8_TEE_INSTANCE_TYPE: $instanceType,
         USD8_TEE_INSTANCE_PROFILE: $instanceProfile,

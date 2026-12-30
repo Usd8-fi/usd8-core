@@ -118,6 +118,10 @@ impl JobStore for FakeStore {
             .push((key.into(), ttl_seconds));
         Ok(format!("https://download.invalid/{key}"))
     }
+
+    async fn upload_url(&self, key: &str, ttl_seconds: u64) -> Result<String, ServiceError> {
+        Ok(format!("https://upload.invalid/{key}?ttl={ttl_seconds}"))
+    }
 }
 
 #[derive(Default)]
@@ -1450,4 +1454,43 @@ async fn settlement_lookup_rejects_another_lanes_chain() {
             .await,
         Err(ServiceError::InvalidRequest)
     ));
+}
+
+#[tokio::test]
+async fn only_the_worker_of_a_live_job_gets_a_link_for_its_own_result() {
+    let secret = b"0123456789abcdef0123456789abcdef";
+    let store = Arc::new(FakeStore::default());
+    let app = app(store.clone(), Arc::new(FakeLauncher::default()));
+    let job_id = app.submit("a", BODY).await.unwrap().job_id;
+    let token = usd8_tee_job_api::upload_token(secret, &job_id).unwrap();
+
+    let link = app.upload_link(&job_id, &token).await.unwrap();
+    assert_eq!(
+        link.upload_url,
+        format!("https://upload.invalid/terminal/{job_id}.json?ttl=300")
+    );
+
+    // Anyone can learn a job id. Without that job's token it gives nothing.
+    let other_job = format!("{}{}", "0".repeat(32), &job_id[32..]);
+    let others = usd8_tee_job_api::upload_token(secret, &other_job).unwrap();
+    let wrong_secret = usd8_tee_job_api::upload_token(&[9; 32], &job_id).unwrap();
+    for bad in ["", "zz", &token[..62], &job_id, &others, &wrong_secret] {
+        let refused = app.upload_link(&job_id, bad).await.unwrap_err();
+        assert_eq!(refused, ServiceError::NotFound, "{bad}");
+    }
+    // A valid token of a job that was never accepted.
+    let refused = app.upload_link(&other_job, &others).await.unwrap_err();
+    assert_eq!(refused, ServiceError::NotFound);
+    assert!(app.upload_link("../secrets", &token).await.is_err());
+
+    // Once the job's time is over, its token is worthless.
+    let key = format!("requests/{job_id}.json");
+    let mut request: serde_json::Value =
+        serde_json::from_slice(&store.objects.lock().unwrap()[&key]).unwrap();
+    request["createdAt"] = 1.into();
+    request["expiresAt"] = 1_801.into();
+    let expired = serde_json::to_vec(&request).unwrap();
+    store.objects.lock().unwrap().insert(key, expired);
+    let refused = app.upload_link(&job_id, &token).await.unwrap_err();
+    assert_eq!(refused, ServiceError::NotFound);
 }

@@ -114,12 +114,12 @@ mod linux {
     use tokio::time::timeout;
     use tokio_vsock::{VsockAddr, VsockListener, VsockStream};
     use usd8_tee_job_api::{
-        AttestedDigestKind, CanonicalRequest, JOB_WIRE_SCHEMA_VERSION, JobPaths, JobWireRequest,
-        MAX_ACCESS_KEY_ID_BYTES, MAX_ARTIFACT_BYTES, MAX_CIPHERTEXT_BYTES, MAX_RESULT_BYTES,
-        MAX_SECRET_ACCESS_KEY_BYTES, MAX_SESSION_TOKEN_BYTES, MAX_WIRE_REQUEST_BYTES,
-        TerminalEnvelope, canonicalize_open_request, canonicalize_request, chain_requires_drpc_key,
-        connect_proxy_port, decrypt_kms_recipient_envelope, enclave_timeout_seconds,
-        extract_attested_digest, parse_kms_recipient_cms, read_frame_async, sign_digest,
+        AttestedDigestKind, CanonicalRequest, EnclaveMessage, JOB_WIRE_SCHEMA_VERSION, JobPaths,
+        JobWireRequest, MAX_ARTIFACT_BYTES, MAX_CIPHERTEXT_BYTES, MAX_RESULT_BYTES,
+        MAX_WIRE_REQUEST_BYTES, TerminalEnvelope, WorkerCredentials, canonicalize_open_request,
+        canonicalize_request, chain_requires_drpc_key, connect_proxy_port,
+        decrypt_kms_recipient_envelope, enclave_timeout_seconds, extract_attested_digest,
+        parse_kms_recipient_cms, read_frame_async, request_credentials, sign_digest,
         stored_request_is_live, verify_job_request_binding, write_frame_async,
     };
     use zeroize::{Zeroize, Zeroizing};
@@ -211,12 +211,7 @@ mod linux {
         if request.schema_version != JOB_WIRE_SCHEMA_VERSION
             || request.region != "eu-central-1"
             || canonical != request.stored_request.request
-            || request.access_key_id.is_empty()
-            || request.secret_access_key.is_empty()
-            || request.session_token.is_empty()
-            || request.access_key_id.len() > MAX_ACCESS_KEY_ID_BYTES
-            || request.secret_access_key.len() > MAX_SECRET_ACCESS_KEY_BYTES
-            || request.session_token.len() > MAX_SESSION_TOKEN_BYTES
+            || !request.credentials.is_well_formed()
         {
             return Err("invalid enclave request".into());
         }
@@ -429,16 +424,14 @@ mod linux {
         }
     }
 
-    async fn process(request: &JobWireRequest) -> Result<TerminalEnvelope, Error> {
-        let (mut signer_ciphertext, mut drpc_ciphertext) =
-            validate(request).map_err(|_| "ENCLAVE_VALIDATE_FAILED")?;
-        let chain_id = request.stored_request.request.chain_id();
-        JOB_CHAIN.store(chain_id, Ordering::Release);
-        let chain_context = chain_id.to_string();
+    async fn kms_client(
+        region: &str,
+        credentials: &WorkerCredentials,
+    ) -> Result<aws_sdk_kms::Client, Error> {
         let credentials = Credentials::new(
-            request.access_key_id.clone(),
-            request.secret_access_key.clone(),
-            Some(request.session_token.clone()),
+            credentials.access_key_id.clone(),
+            credentials.secret_access_key.clone(),
+            Some(credentials.session_token.clone()),
             None,
             "usd8-parent-instance-role",
         );
@@ -460,12 +453,24 @@ mod linux {
             },
         );
         let sdk = aws_config::defaults(aws_config::BehaviorVersion::latest())
-            .region(Region::new(request.region.clone()))
+            .region(Region::new(region.to_owned()))
             .credentials_provider(credentials)
             .http_client(http_client)
             .load()
             .await;
-        let kms = aws_sdk_kms::Client::new(&sdk);
+        Ok(aws_sdk_kms::Client::new(&sdk))
+    }
+
+    async fn process(
+        request: &JobWireRequest,
+        stream: &mut VsockStream,
+    ) -> Result<TerminalEnvelope, Error> {
+        let (mut signer_ciphertext, mut drpc_ciphertext) =
+            validate(request).map_err(|_| "ENCLAVE_VALIDATE_FAILED")?;
+        let chain_id = request.stored_request.request.chain_id();
+        JOB_CHAIN.store(chain_id, Ordering::Release);
+        let chain_context = chain_id.to_string();
+        let kms = kms_client(&request.region, &request.credentials).await?;
         let canonical_request = serde_json::to_vec(&request.stored_request.request)?;
         let job_binding = binding(
             b"USD8_TEE_DRPC_V1\0",
@@ -506,6 +511,11 @@ mod linux {
             b"USD8_TEE_SIGNER_V1\0",
             &[request.stored_request.job_id.as_bytes(), &digest],
         );
+        let credentials = timeout(Duration::from_secs(60), request_credentials(stream))
+            .await
+            .map_err(|_| "SIGNER_DECRYPT_FAILED")?
+            .map_err(|_| "SIGNER_DECRYPT_FAILED")?;
+        let kms = kms_client(&request.region, &credentials).await?;
         let (mut private_key, signer_attestation) = recipient_decrypt(
             &kms,
             &signer_ciphertext,
@@ -551,7 +561,7 @@ mod linux {
         }
         let request =
             read_frame_async::<_, JobWireRequest>(&mut stream, MAX_WIRE_REQUEST_BYTES).await?;
-        let terminal = match process(&request).await {
+        let terminal = match process(&request, &mut stream).await {
             Ok(terminal) => terminal,
             Err(error) => {
                 let detail = error.to_string();
@@ -559,7 +569,8 @@ mod linux {
                 TerminalEnvelope::failed(&request.stored_request.job_id, code)
             }
         };
-        write_frame_async(&mut stream, &terminal, MAX_RESULT_BYTES).await?;
+        let message = EnclaveMessage::Terminal(terminal);
+        write_frame_async(&mut stream, &message, MAX_RESULT_BYTES).await?;
         Ok(())
     }
 }

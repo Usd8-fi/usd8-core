@@ -24,9 +24,10 @@ mod linux {
     use tokio_vsock::{VsockAddr, VsockListener, VsockStream};
     use usd8_tee_job_api::{
         JOB_WIRE_SCHEMA_VERSION, JobPaths, JobWireRequest, KMS_RELAY_AUTHORITY, KMS_RELAY_PORT,
-        MAX_CIPHERTEXT_BYTES, MAX_RESULT_BYTES, MAX_STORED_REQUEST_BYTES, MAX_WIRE_REQUEST_BYTES,
-        RPC_RELAYS, STORED_REQUEST_SCHEMA_VERSION, StoredRequest, TerminalEnvelope,
-        chain_requires_drpc_key, parent_timeout_seconds, read_frame_async, write_frame_async,
+        MAX_CIPHERTEXT_BYTES, MAX_STORED_REQUEST_BYTES, MAX_WIRE_REQUEST_BYTES, RPC_RELAYS,
+        STORED_REQUEST_SCHEMA_VERSION, StoredRequest, TerminalEnvelope, WorkerCredentials,
+        chain_requires_drpc_key, parent_timeout_seconds, read_terminal, request_upload_link,
+        store_result, write_frame_async,
     };
 
     type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -41,7 +42,8 @@ mod linux {
         request_get_url: String,
         signer_get_url: String,
         drpc_get_url: String,
-        terminal_put_url: String,
+        upload_link_url: String,
+        upload_token: String,
     }
 
     impl Config {
@@ -55,7 +57,8 @@ mod linux {
                 request_get_url: capability_url("USD8_REQUEST_GET_URL_HEX")?,
                 signer_get_url: capability_url("USD8_SIGNER_GET_URL_HEX")?,
                 drpc_get_url: optional_capability_url("USD8_DRPC_GET_URL_HEX")?,
-                terminal_put_url: capability_url("USD8_TERMINAL_PUT_URL_HEX")?,
+                upload_link_url: capability_url("USD8_UPLOAD_LINK_URL_HEX")?,
+                upload_token: env::var("USD8_UPLOAD_TOKEN")?,
             };
             JobPaths::new(&value.job_id)?;
             if value.region != "eu-central-1"
@@ -127,25 +130,20 @@ mod linux {
         Ok(bytes)
     }
 
-    async fn put_terminal(
-        client: &reqwest::Client,
-        url: &str,
-        terminal: &TerminalEnvelope,
-    ) -> Result<(), Error> {
-        let response = client
-            .put(url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header(reqwest::header::IF_NONE_MATCH, "*")
-            .body(serde_json::to_vec(terminal)?)
-            .send()
-            .await?;
-        if response.status().is_success()
-            || response.status() == reqwest::StatusCode::PRECONDITION_FAILED
-        {
-            Ok(())
-        } else {
-            Err(format!("terminal capability failed: {}", response.status()).into())
-        }
+    /// The machine's login as it is now. AWS replaces it before it expires.
+    async fn current_credentials(sdk: &aws_config::SdkConfig) -> Result<WorkerCredentials, Error> {
+        let provider = sdk
+            .credentials_provider()
+            .ok_or("AWS credentials unavailable")?;
+        let credentials = provider.provide_credentials().await?;
+        let token = credentials
+            .session_token()
+            .ok_or("session token required")?;
+        Ok(WorkerCredentials {
+            access_key_id: credentials.access_key_id().to_owned(),
+            secret_access_key: credentials.secret_access_key().to_owned(),
+            session_token: token.to_owned(),
+        })
     }
 
     async fn proxy(listener: VsockListener, destination: &'static str) -> Result<(), Error> {
@@ -175,6 +173,8 @@ mod linux {
         sdk: &aws_config::SdkConfig,
     ) -> Result<TerminalEnvelope, Error> {
         verify_eif(&config.eif_path, &config.eif_sha256)?;
+        // If a result cannot be stored, find out now and not after hours of computation.
+        request_upload_link(client, &config.upload_link_url, &config.upload_token).await?;
         let request_bytes =
             get_capability(client, &config.request_get_url, MAX_STORED_REQUEST_BYTES).await?;
         let request: StoredRequest = serde_json::from_slice(&request_bytes)?;
@@ -192,13 +192,6 @@ mod linux {
         } else {
             get_capability(client, &config.drpc_get_url, MAX_CIPHERTEXT_BYTES).await?
         };
-        let provider = sdk
-            .credentials_provider()
-            .ok_or("AWS credentials unavailable")?;
-        let credentials = provider.provide_credentials().await?;
-        let token = credentials
-            .session_token()
-            .ok_or("session token required")?;
         // Relay only the RPC of the chain this job targets; the enclave's CONNECT
         // filter maps each authority to the same fixed port.
         let chain_id = request.request.chain_id();
@@ -211,9 +204,7 @@ mod linux {
             schema_version: JOB_WIRE_SCHEMA_VERSION,
             stored_request: request,
             region: config.region.clone(),
-            access_key_id: credentials.access_key_id().to_owned(),
-            secret_access_key: credentials.secret_access_key().to_owned(),
-            session_token: token.to_owned(),
+            credentials: current_credentials(sdk).await?,
             signer_ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(signer),
             drpc_ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(drpc),
         };
@@ -246,7 +237,7 @@ mod linux {
         write_frame_async(&mut stream, &wire, MAX_WIRE_REQUEST_BYTES).await?;
         let terminal = timeout(
             Duration::from_secs(response_timeout),
-            read_frame_async::<_, TerminalEnvelope>(&mut stream, MAX_RESULT_BYTES),
+            read_terminal(&mut stream, || current_credentials(sdk)),
         )
         .await??;
         if terminal.schema_version != 1 || terminal.job_id != config.job_id {
@@ -269,7 +260,14 @@ mod linux {
             Ok(terminal) => terminal,
             Err(_) => TerminalEnvelope::failed(&config.job_id, "PARENT_FAILED"),
         };
-        put_terminal(&client, &config.terminal_put_url, &terminal).await
+        store_result(
+            &client,
+            &config.upload_link_url,
+            &config.upload_token,
+            &terminal,
+            &[5, 15, 30, 60, 120].map(Duration::from_secs),
+        )
+        .await
     }
 }
 

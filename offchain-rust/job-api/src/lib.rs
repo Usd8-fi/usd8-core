@@ -19,9 +19,10 @@ pub use kms_recipient_cms::{KmsRecipientEnvelope, parse_kms_recipient_cms};
 const MAX_UINT256: &str =
     "115792089237316195423570985008687907853269984665640564039457584007913129639935";
 const JOB_ID_DOMAIN: &[u8] = b"USD8_TEE_JOB_V4\0";
+const UPLOAD_TOKEN_DOMAIN: &[u8] = b"USD8_TEE_UPLOAD_V1\0";
 const REQUEST_COMMITMENT_DOMAIN: &[u8] = b"USD8_TEE_REQUEST_V1\0";
 
-pub const JOB_WIRE_SCHEMA_VERSION: u32 = 4;
+pub const JOB_WIRE_SCHEMA_VERSION: u32 = 5;
 pub const STORED_REQUEST_SCHEMA_VERSION: u32 = 4;
 
 /// Shared by the enclave response, parent receiver and stored-result reader.
@@ -95,15 +96,37 @@ pub fn is_expired(launched_at_secs: i64, now_secs: i64, ttl_secs: i64) -> bool {
     ttl_secs > 0 && now_secs.saturating_sub(launched_at_secs) > ttl_secs
 }
 
+/// The worker machine's temporary AWS login. AWS replaces it every few hours.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkerCredentials {
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: String,
+}
+
+impl WorkerCredentials {
+    pub fn is_well_formed(&self) -> bool {
+        let fits = |value: &str, max| !value.is_empty() && value.len() <= max;
+        fits(&self.access_key_id, MAX_ACCESS_KEY_ID_BYTES)
+            && fits(&self.secret_access_key, MAX_SECRET_ACCESS_KEY_BYTES)
+            && fits(&self.session_token, MAX_SESSION_TOKEN_BYTES)
+    }
+}
+
+impl std::fmt::Debug for WorkerCredentials {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("[REDACTED]")
+    }
+}
+
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct JobWireRequest {
     pub schema_version: u32,
     pub stored_request: StoredRequest,
     pub region: String,
-    pub access_key_id: String,
-    pub secret_access_key: String,
-    pub session_token: String,
+    pub credentials: WorkerCredentials,
     pub signer_ciphertext_b64: String,
     pub drpc_ciphertext_b64: String,
 }
@@ -115,7 +138,7 @@ impl std::fmt::Debug for JobWireRequest {
             .field("schema_version", &self.schema_version)
             .field("stored_request", &self.stored_request)
             .field("region", &self.region)
-            .field("credentials", &"[REDACTED]")
+            .field("credentials", &self.credentials)
             .field("ciphertexts", &"[REDACTED]")
             .finish()
     }
@@ -188,6 +211,50 @@ pub async fn read_frame_async<R: tokio::io::AsyncRead + Unpin, T: for<'de> Deser
         .await
         .map_err(|_| WireError::Io)?;
     serde_json::from_slice(&bytes).map_err(|_| WireError::InvalidJson)
+}
+
+/// What the enclave sends the parent while a job runs.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EnclaveMessage {
+    /// The computation is done and the signing key is needed. The login sent with the job can
+    /// be hours old by now, so ask for the current one.
+    NeedCredentials,
+    Terminal(TerminalEnvelope),
+}
+
+/// Enclave side: gets the worker's current login from the parent.
+pub async fn request_credentials<S>(stream: &mut S) -> Result<WorkerCredentials, WireError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    write_frame_async(stream, &EnclaveMessage::NeedCredentials, MAX_RESULT_BYTES).await?;
+    let credentials: WorkerCredentials = read_frame_async(stream, MAX_WIRE_REQUEST_BYTES).await?;
+    if !credentials.is_well_formed() {
+        return Err(WireError::InvalidJson);
+    }
+    Ok(credentials)
+}
+
+/// Parent side: waits for the result, and sends the current login once if asked.
+pub async fn read_terminal<S, E, F>(
+    stream: &mut S,
+    current_credentials: impl FnOnce() -> F,
+) -> Result<TerminalEnvelope, E>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    E: From<WireError>,
+    F: Future<Output = Result<WorkerCredentials, E>>,
+{
+    if let EnclaveMessage::Terminal(terminal) = read_frame_async(stream, MAX_RESULT_BYTES).await? {
+        return Ok(terminal);
+    }
+    let credentials = current_credentials().await?;
+    write_frame_async(stream, &credentials, MAX_WIRE_REQUEST_BYTES).await?;
+    match read_frame_async(stream, MAX_RESULT_BYTES).await? {
+        EnclaveMessage::Terminal(terminal) => Ok(terminal),
+        EnclaveMessage::NeedCredentials => Err(WireError::InvalidJson.into()),
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -324,13 +391,13 @@ pub enum CanonicalRequest {
 }
 
 /// How long a worker may live when `USD8_TEE_MAX_AGE_SECONDS` is unset.
-pub const DEFAULT_JOB_TTL_SECONDS: u64 = 9_000;
+pub const DEFAULT_JOB_TTL_SECONDS: u64 = 19_800;
 
 /// `USD8_TEE_MAX_AGE_SECONDS` for the job API and the janitor. A shorter life than a full
 /// settlement run would terminate the worker while it is still computing.
 pub fn job_ttl_seconds(configured: Option<&str>) -> Result<u64, String> {
     // Parent timeout plus the machine's own service timeout margin.
-    const SHORTEST: u64 = 9_000;
+    const SHORTEST: u64 = DEFAULT_JOB_TTL_SECONDS;
     let seconds = configured
         .map(str::parse::<u64>)
         .transpose()
@@ -346,14 +413,14 @@ pub fn job_ttl_seconds(configured: Option<&str>) -> Result<u64, String> {
 
 pub const fn enclave_timeout_seconds(request: &CanonicalRequest) -> u64 {
     match request {
-        CanonicalRequest::Settlement(_) => 7_200,
+        CanonicalRequest::Settlement(_) => 18_000,
         CanonicalRequest::Open(_) => 300,
     }
 }
 
 pub const fn parent_timeout_seconds(request: &CanonicalRequest) -> u64 {
     match request {
-        CanonicalRequest::Settlement(_) => 7_500,
+        CanonicalRequest::Settlement(_) => 18_300,
         CanonicalRequest::Open(_) => 360,
     }
 }
@@ -510,6 +577,26 @@ pub fn canonical_work_id(
     Ok(hex::encode(hash.finalize()))
 }
 
+/// Request header that carries [`upload_token`].
+pub const UPLOAD_TOKEN_HEADER: &str = "x-usd8-upload-token";
+/// The link is used at once, so it can be short-lived.
+const UPLOAD_LINK_TTL_SECONDS: u64 = 300;
+
+fn upload_mac(secret: &[u8], job_id: &str) -> Result<HmacSha256, ProtocolError> {
+    let mut mac = HmacSha256::new_from_slice(secret).map_err(|_| ProtocolError::WeakSecret)?;
+    mac.update(UPLOAD_TOKEN_DOMAIN);
+    mac.update(job_id.as_bytes());
+    Ok(mac)
+}
+
+/// Lets the worker of exactly this job ask for the link that stores its result. Unlike a link,
+/// it does not depend on an AWS login that may expire during the run.
+pub fn upload_token(secret: &[u8], job_id: &str) -> Result<String, ProtocolError> {
+    Ok(hex::encode(
+        upload_mac(secret, job_id)?.finalize().into_bytes(),
+    ))
+}
+
 pub fn derive_job_id(
     secret: &[u8],
     idempotency_key: &str,
@@ -648,7 +735,10 @@ pub struct WorkerCapabilities {
     pub request_get_url: String,
     pub signer_get_url: String,
     pub drpc_get_url: String,
-    pub terminal_put_url: String,
+    /// Where the finished job gets the link for its result, and the secret that proves
+    /// which job is asking.
+    pub upload_link_url: String,
+    pub upload_token: String,
 }
 
 impl LaunchTemplate {
@@ -667,30 +757,37 @@ impl LaunchTemplate {
     ) -> Result<String, ServiceError> {
         JobPaths::new(job_id).map_err(|_| ServiceError::InvalidRequest)?;
         let request_path = format!("/requests/{job_id}.json");
-        let terminal_path = format!("/terminal/{job_id}.json");
         if !valid_capability_url(&capabilities.request_get_url)
             || !valid_capability_url(&capabilities.signer_get_url)
             || !(capabilities.drpc_get_url.is_empty()
                 || valid_capability_url(&capabilities.drpc_get_url))
-            || !valid_capability_url(&capabilities.terminal_put_url)
             || !capabilities.request_get_url.contains(&request_path)
-            || !capabilities.terminal_put_url.contains(&terminal_path)
+            || !valid_capability_url(&capabilities.upload_link_url)
+            || !capabilities
+                .upload_link_url
+                .ends_with(&format!("/jobs/{job_id}"))
+            || !valid_upload_token(&capabilities.upload_token)
         {
             return Err(ServiceError::InvalidRequest);
         }
         let script = format!(
-            "#!/bin/bash\nset -euo pipefail\numask 077\ninstall -d -m 0700 /run/usd8\ncat > /run/usd8/job.env <<'USD8_JOB_ENV'\nUSD8_JOB_ID={job_id}\nAWS_REGION={}\nUSD8_REQUEST_GET_URL_HEX={}\nUSD8_SIGNER_GET_URL_HEX={}\nUSD8_DRPC_GET_URL_HEX={}\nUSD8_TERMINAL_PUT_URL_HEX={}\nUSD8_JOB_ENV\nchmod 0600 /run/usd8/job.env\nsystemctl start usd8-tee-job.service\n",
+            "#!/bin/bash\nset -euo pipefail\numask 077\ninstall -d -m 0700 /run/usd8\ncat > /run/usd8/job.env <<'USD8_JOB_ENV'\nUSD8_JOB_ID={job_id}\nAWS_REGION={}\nUSD8_REQUEST_GET_URL_HEX={}\nUSD8_SIGNER_GET_URL_HEX={}\nUSD8_DRPC_GET_URL_HEX={}\nUSD8_UPLOAD_LINK_URL_HEX={}\nUSD8_UPLOAD_TOKEN={}\nUSD8_JOB_ENV\nchmod 0600 /run/usd8/job.env\nsystemctl start usd8-tee-job.service\n",
             self.region,
             hex::encode(&capabilities.request_get_url),
             hex::encode(&capabilities.signer_get_url),
             hex::encode(&capabilities.drpc_get_url),
-            hex::encode(&capabilities.terminal_put_url),
+            hex::encode(&capabilities.upload_link_url),
+            capabilities.upload_token,
         );
         if script.len() > 16 * 1024 {
             return Err(ServiceError::InvalidRequest);
         }
         Ok(script)
     }
+}
+
+fn valid_upload_token(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn valid_capability_url(value: &str) -> bool {
@@ -811,6 +908,10 @@ pub trait JobStore: Send + Sync {
     async fn create(&self, key: &str, value: &[u8]) -> Result<CreateOutcome, ServiceError>;
     async fn get(&self, key: &str, max_bytes: usize) -> Result<Option<Vec<u8>>, ServiceError>;
     async fn download_url(&self, key: &str, ttl_seconds: u64) -> Result<String, ServiceError>;
+    /// A link that can create this one object and never replace it.
+    async fn upload_url(&self, _key: &str, _ttl_seconds: u64) -> Result<String, ServiceError> {
+        Err(ServiceError::Unavailable)
+    }
 }
 
 #[async_trait]
@@ -876,6 +977,12 @@ pub struct SubmitOutcome {
     pub job_id: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UploadLink {
+    pub upload_url: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PollOutcome {
@@ -932,6 +1039,60 @@ impl TerminalEnvelope {
 pub enum TerminalStatus {
     Completed,
     Failed,
+}
+
+/// Worker side: asks the job API for a fresh link that stores this job's result.
+#[cfg(feature = "parent")]
+pub async fn request_upload_link(
+    client: &reqwest::Client,
+    link_url: &str,
+    token: &str,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let response = client
+        .get(link_url)
+        .header(UPLOAD_TOKEN_HEADER, token)
+        .send()
+        .await?
+        .error_for_status()?;
+    let link: UploadLink = serde_json::from_slice(&response.bytes().await?)?;
+    Ok(link.upload_url)
+}
+
+/// Stores the result. Each attempt uses a new link, and `waits` are the pauses between
+/// attempts, so a short outage does not cost hours of computation.
+#[cfg(feature = "parent")]
+pub async fn store_result(
+    client: &reqwest::Client,
+    link_url: &str,
+    token: &str,
+    terminal: &TerminalEnvelope,
+    waits: &[std::time::Duration],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let body = serde_json::to_vec(terminal)?;
+    let attempt = || async {
+        let url = request_upload_link(client, link_url, token).await?;
+        let response = client
+            .put(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::IF_NONE_MATCH, "*")
+            .body(body.clone())
+            .send()
+            .await?;
+        // Already stored, for example by an attempt whose answer was lost.
+        if response.status() != reqwest::StatusCode::PRECONDITION_FAILED {
+            response.error_for_status()?;
+        }
+        Ok(())
+    };
+    let mut outcome = attempt().await;
+    for wait in waits {
+        if outcome.is_ok() {
+            break;
+        }
+        tokio::time::sleep(*wait).await;
+        outcome = attempt().await;
+    }
+    outcome
 }
 
 /// Marks a settlement computed outside the enclave and signed by the authorized backup signer.
@@ -1533,6 +1694,35 @@ impl<S: JobStore, L: InstanceLauncher> App<S, L> {
             });
         }
         Err(ServiceError::Unavailable)
+    }
+
+    /// A fresh link for the result of `job_id`, for the worker that holds its upload token.
+    pub async fn upload_link(&self, job_id: &str, token: &str) -> Result<UploadLink, ServiceError> {
+        let paths = JobPaths::new(job_id).map_err(|_| ServiceError::InvalidRequest)?;
+        let token = hex::decode(token).map_err(|_| ServiceError::NotFound)?;
+        upload_mac(&self.config.job_secret, job_id)
+            .map_err(|_| ServiceError::Unavailable)?
+            .verify_slice(&token)
+            .map_err(|_| ServiceError::NotFound)?;
+        let stored = self
+            .store
+            .get(&paths.request, MAX_STORED_REQUEST_BYTES)
+            .await?
+            .ok_or(ServiceError::NotFound)?;
+        let stored: StoredRequest =
+            serde_json::from_slice(&stored).map_err(|_| ServiceError::InvalidStoredResult)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| ServiceError::Unavailable)?
+            .as_secs();
+        if stored.job_id != job_id || !stored_request_is_live(&stored, now) {
+            return Err(ServiceError::NotFound);
+        }
+        let upload_url = self
+            .store
+            .upload_url(&paths.terminal, UPLOAD_LINK_TTL_SECONDS)
+            .await?;
+        Ok(UploadLink { upload_url })
     }
 
     pub async fn poll(&self, job_id: &str) -> Result<PollOutcome, ServiceError> {

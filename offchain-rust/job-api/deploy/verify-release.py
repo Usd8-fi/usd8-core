@@ -181,7 +181,7 @@ def verify_attested_role_binding(statement: dict[str, Any], role_arn: str) -> No
 
 
 LANE_FIELDS = (
-    "chainId", "network", "lambdaFunction", "jobBucket", "kmsKeyId",
+    "chainId", "network", "lambdaFunction", "jobBucket", "jobApiUrl", "kmsKeyId",
     "instanceRole", "instanceRoleArn", "instanceProfile", "lambdaRole",
 )
 LANE_IDENTITY_FIELDS = LANE_FIELDS[2:]
@@ -225,6 +225,7 @@ def verify_lane_identity(aws: dict[str, Any], lanes: Optional[list[dict[str, Any
     actual = {
         "lambdaFunction": aws["lambdaFunction"],
         "jobBucket": environment.get("USD8_JOB_BUCKET"),
+        "jobApiUrl": environment.get("USD8_JOB_API_URL"),
         "kmsKeyId": aws["kmsKeyId"],
         "instanceRole": aws["instanceRole"],
         "instanceRoleArn": aws["instanceRoleArn"],
@@ -249,7 +250,7 @@ PRECHECK_DRPC_KEY_PARAMETER = re.compile(r"/usd8/[a-z0-9-]+(?:/[a-z0-9-]+){1,4}"
 
 def valid_worker_age(value):
     """Same bounds as `job_ttl_seconds` in job-api/src/lib.rs."""
-    return re.fullmatch(r"[1-9][0-9]{0,5}", str(value)) is not None and 9_000 <= int(value) <= 86_400
+    return re.fullmatch(r"[1-9][0-9]{0,5}", str(value)) is not None and 19_800 <= int(value) <= 86_400
 
 
 def verify_job_environment_schema(environment: Any) -> None:
@@ -257,7 +258,7 @@ def verify_job_environment_schema(environment: Any) -> None:
         "USD8_REGISTRY", "USD8_DEFI_INSURANCE", "USD8_JOB_BUCKET", "USD8_TEE_AMI_ID",
         "USD8_TEE_INSTANCE_TYPE", "USD8_TEE_INSTANCE_PROFILE", "USD8_TEE_SUBNET_ID",
         "USD8_TEE_SECURITY_GROUP_ID", "USD8_MAX_ACTIVE_WORKERS", "USD8_MAX_STARTS_PER_HOUR",
-        "USD8_CHAIN_ID",
+        "USD8_CHAIN_ID", "USD8_JOB_API_URL",
     }
     optional = {"USD8_TEE_MAX_AGE_SECONDS", "USD8_EC2_RECONCILIATION_BOUND_SECONDS",
                 "USD8_PRECHECK_DRPC_KEY_PARAMETER"}

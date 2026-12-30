@@ -11,6 +11,7 @@ from its compiled-in network table and signs only with that chain's measured sig
 | Lambda `USD8_CHAIN_ID` | `1` | `11155111` |
 | Job API Lambda | `usd8-tee-job-api-mainnet` | `usd8-tee-job-api` |
 | HTTP API | `usd8-tee-job-mainnet` | `usd8-tee-job-public` |
+| HTTP API address (`USD8_JOB_API_URL`) | `https://c8cnx9estd.execute-api.eu-central-1.amazonaws.com` | `https://u3eb72vdu4.execute-api.eu-central-1.amazonaws.com` |
 | Job bucket | `usd8-tee-jobs-mainnet-919437049909-eu-central-1` | `usd8-tee-jobs-919437049909-eu-central-1` |
 | Lambda / instance roles | `USD8TeeMainnetLambdaRole`, `USD8TeeMainnetInstanceRole` | `USD8TeeLambdaRole`, `USD8TeeInstanceRole` |
 | KMS key | `alias/usd8-tee-mainnet-signer-wrap-v1` | `alias/usd8-tee-sepolia-signer-wrap-v2` |

@@ -19,6 +19,7 @@ def manifest():
                 "lambdaPolicyName": "LambdaPolicy", "janitorRole": "JanitorRole", "janitorPolicyName": "JanitorPolicy",
                 "lambdaFunction": "usd8-tee-job-api", "janitorFunction": "usd8-tee-janitor",
                 "lambdaEnvironment": {"USD8_JOB_BUCKET": "usd8-tee-jobs-919437049909-eu-central-1",
+                    "USD8_JOB_API_URL": "https://u3eb72vdu4.execute-api.eu-central-1.amazonaws.com",
                     "USD8_TEE_AMI_ID": "ami-123456789abcdef01", "USD8_TEE_INSTANCE_TYPE": "m6i.xlarge",
                     "USD8_TEE_INSTANCE_PROFILE": "USD8TeeInstanceProfile",
                     "USD8_TEE_SUBNET_ID": "subnet-0d42339eecdaddbaa",
@@ -418,6 +419,7 @@ class LaneIdentityTest(unittest.TestCase):
             ("lambdaFunction", ("lambdaFunction",)),
             ("lambdaRole", ("lambdaRole",)),
             ("jobBucket", ("lambdaEnvironment", "USD8_JOB_BUCKET")),
+            ("jobApiUrl", ("lambdaEnvironment", "USD8_JOB_API_URL")),
             ("instanceProfile", ("lambdaEnvironment", "USD8_TEE_INSTANCE_PROFILE")),
         ):
             mixed = json.loads(json.dumps(aws))

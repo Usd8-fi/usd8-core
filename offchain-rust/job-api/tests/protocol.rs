@@ -15,8 +15,8 @@ fn request_timeouts_are_kind_specific_and_bounded() {
         REGISTRY,
     )
     .unwrap();
-    assert_eq!(enclave_timeout_seconds(&settlement), 7_200);
-    assert_eq!(parent_timeout_seconds(&settlement), 7_500);
+    assert_eq!(enclave_timeout_seconds(&settlement), 5 * 3_600);
+    assert_eq!(parent_timeout_seconds(&settlement), 18_300);
     assert_eq!(enclave_timeout_seconds(&open), 300);
     assert_eq!(parent_timeout_seconds(&open), 360);
 
@@ -30,9 +30,9 @@ fn request_timeouts_are_kind_specific_and_bounded() {
         .unwrap();
     assert!(parent_timeout_seconds(&settlement) < minutes * 60);
     assert!(minutes * 60 < job_ttl_seconds(None).unwrap());
-    assert_eq!(job_ttl_seconds(None), Ok(9_000));
+    assert_eq!(job_ttl_seconds(None), Ok(19_800));
     assert_eq!(job_ttl_seconds(Some("86400")), Ok(86_400));
-    for bad in ["1800", "8999", "86401", "", "2h"] {
+    for bad in ["1800", "19799", "86401", "", "5h"] {
         assert!(job_ttl_seconds(Some(bad)).is_err(), "{bad}");
     }
 }

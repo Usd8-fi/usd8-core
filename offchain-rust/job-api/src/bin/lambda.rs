@@ -28,8 +28,8 @@ use usd8_settlement::incident_open::IncidentOpenError;
 use usd8_settlement::rpc::HttpRpc;
 use usd8_tee_job_api::{
     App, AppConfig, CanonicalRequest, CreateOutcome, InstanceLauncher, JobPaths, JobStore,
-    LaunchTemplate, MAX_RESULT_BYTES, ServiceError, SettlementLocator, WorkerCapabilities,
-    canonicalize_open_request,
+    LaunchTemplate, MAX_RESULT_BYTES, ServiceError, SettlementLocator, UPLOAD_TOKEN_HEADER,
+    WorkerCapabilities, canonicalize_open_request,
 };
 
 const MAX_REQUEST_BYTES: usize = 4096;
@@ -365,6 +365,22 @@ impl JobStore for S3Store {
             .map_err(|_| ServiceError::Unavailable)?;
         Ok(request.uri().to_string())
     }
+
+    async fn upload_url(&self, key: &str, ttl_seconds: u64) -> Result<String, ServiceError> {
+        let config = PresigningConfig::expires_in(Duration::from_secs(ttl_seconds))
+            .map_err(|_| ServiceError::Unavailable)?;
+        let request = self
+            .client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .content_type("application/json")
+            .if_none_match("*")
+            .presigned(config)
+            .await
+            .map_err(|_| ServiceError::Unavailable)?;
+        Ok(request.uri().to_string())
+    }
 }
 
 struct Ec2Launcher {
@@ -380,6 +396,9 @@ struct Ec2Launcher {
     subnet_id: String,
     security_group_id: String,
     launch_template: LaunchTemplate,
+    /// This API's own address, for the worker to ask for its upload link.
+    job_api_url: String,
+    job_secret: Vec<u8>,
     capability_ttl_seconds: u64,
     ec2_ambiguity_seconds: Option<u64>,
 }
@@ -429,21 +448,6 @@ impl Ec2Launcher {
             .map_err(|_| ServiceError::CapabilitiesUnavailable)
     }
 
-    async fn presign_terminal_put(&self, key: &str) -> Result<String, ServiceError> {
-        let config = PresigningConfig::expires_in(Duration::from_secs(self.capability_ttl_seconds))
-            .map_err(|_| ServiceError::CapabilitiesUnavailable)?;
-        self.s3
-            .put_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .content_type("application/json")
-            .if_none_match("*")
-            .presigned(config)
-            .await
-            .map(|request| request.uri().to_string())
-            .map_err(|_| ServiceError::CapabilitiesUnavailable)
-    }
-
     async fn new_capabilities(&self, job_id: &str) -> Result<WorkerCapabilities, ServiceError> {
         let paths = JobPaths::new(job_id).map_err(|_| ServiceError::InvalidRequest)?;
         Ok(WorkerCapabilities {
@@ -456,7 +460,9 @@ impl Ec2Launcher {
             } else {
                 String::new()
             },
-            terminal_put_url: self.presign_terminal_put(&paths.terminal).await?,
+            upload_link_url: format!("{}/jobs/{job_id}", self.job_api_url),
+            upload_token: usd8_tee_job_api::upload_token(&self.job_secret, job_id)
+                .map_err(|_| ServiceError::CapabilitiesUnavailable)?,
         })
     }
 
@@ -942,9 +948,20 @@ async fn handle_inner(
                 .strip_prefix("/jobs/")
                 .filter(|job_id| !job_id.contains('/'))
             {
-                Some(job_id) => app.poll(job_id).await.and_then(|value| {
-                    json_response(200, &value).map_err(|_| ServiceError::Unavailable)
-                }),
+                Some(job_id) => match request.headers().get(UPLOAD_TOKEN_HEADER) {
+                    // The job's own worker asks where to store its result. This is not a route
+                    // of its own because a route missing from the HTTP API would only show up
+                    // when a worker needs it.
+                    Some(token) => app
+                        .upload_link(job_id, token.to_str().unwrap_or_default())
+                        .await
+                        .and_then(|value| {
+                            json_response(200, &value).map_err(|_| ServiceError::Unavailable)
+                        }),
+                    None => app.poll(job_id).await.and_then(|value| {
+                        json_response(200, &value).map_err(|_| ServiceError::Unavailable)
+                    }),
+                },
                 None => Err(ServiceError::InvalidRequest),
             }
         }
@@ -1050,7 +1067,7 @@ async fn main() -> Result<(), Error> {
                 chain_id: configured_chain_id(),
                 registry,
                 defi_insurance: defi_insurance.clone(),
-                job_secret: secret,
+                job_secret: secret.clone(),
                 max_result_bytes: MAX_RESULT_BYTES,
                 max_inline_result_bytes: 5 * 1024 * 1024,
                 result_url_ttl_seconds: 300,
@@ -1083,13 +1100,15 @@ async fn main() -> Result<(), Error> {
                 module: Address::from_str(&defi_insurance)
                     .map_err(|_| "USD8_DEFI_INSURANCE is invalid")?,
                 s3: aws_sdk_s3::Client::new(&sdk),
+                launch_template: LaunchTemplate::new(region)?,
+                job_api_url: required("USD8_JOB_API_URL")?,
+                job_secret: secret,
                 bucket,
                 image_id: required("USD8_TEE_AMI_ID")?,
                 instance_type: required("USD8_TEE_INSTANCE_TYPE")?,
                 instance_profile: required("USD8_TEE_INSTANCE_PROFILE")?,
                 subnet_id: required("USD8_TEE_SUBNET_ID")?,
                 security_group_id: required("USD8_TEE_SECURITY_GROUP_ID")?,
-                launch_template: LaunchTemplate::new(region)?,
                 capability_ttl_seconds,
                 // Explicit operator attestation; AWS does not publish a hard
                 // eventual-visibility bound. Absent => positive evidence only.
@@ -1260,6 +1279,8 @@ mod tests {
             subnet_id: "subnet-test".into(),
             security_group_id: "sg-test".into(),
             launch_template: usd8_tee_job_api::LaunchTemplate::new("eu-central-1").unwrap(),
+            job_api_url: "https://jobs.example".into(),
+            job_secret: vec![7; 32],
             capability_ttl_seconds: 2700,
             ec2_ambiguity_seconds: Some(300),
         }
@@ -1586,6 +1607,18 @@ mod tests {
     use lambda_http::Body;
     use usd8_settlement::incident_open::{IncidentOpenError, IncidentOpenPrecheck};
     use usd8_tee_job_api::ServiceError;
+
+    #[tokio::test]
+    async fn upload_link_creates_one_object_and_is_short_lived() {
+        use usd8_tee_job_api::JobStore;
+        let (store, server, _) = local_s3("").await;
+        server.abort();
+        let url = store.upload_url("terminal/a.json", 300).await.unwrap();
+        assert!(url.contains("/terminal/a.json?"));
+        assert!(url.contains("X-Amz-Expires=300"));
+        // The storage rejects the link unless both headers are sent as signed.
+        assert!(url.contains("X-Amz-SignedHeaders=content-type%3Bhost%3Bif-none-match"));
+    }
 
     #[test]
     fn capability_ttl_outlives_maximum_job_lifetime() {
