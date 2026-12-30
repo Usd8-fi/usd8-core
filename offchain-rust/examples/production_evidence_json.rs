@@ -15,7 +15,7 @@ use usd8_settlement::chain::{
     spent_score_at,
 };
 use usd8_settlement::checkpoint::BulkScoreSource;
-use usd8_settlement::config::{LOG_RESULT_CAP, MAX_LOG_RANGE};
+use usd8_settlement::config::MAX_LOG_RANGE;
 use usd8_settlement::engine::is_circular_pool;
 use usd8_settlement::rpc::{HttpRpc, LogMetrics};
 use usd8_settlement::{Address, allocate, parse_json};
@@ -382,7 +382,6 @@ async fn planned_benchmark(arguments: &[String]) -> Result<Value, Box<dyn std::e
         score_cutoff_block,
         reference_block,
         MAX_LOG_RANGE,
-        LOG_RESULT_CAP,
     )
     .await?;
 
@@ -396,7 +395,6 @@ async fn planned_benchmark(arguments: &[String]) -> Result<Value, Box<dyn std::e
                 accounts.clone(),
                 config.chain_id,
                 MAX_LOG_RANGE,
-                LOG_RESULT_CAP,
             )
             .await?,
         )
@@ -414,7 +412,6 @@ async fn planned_benchmark(arguments: &[String]) -> Result<Value, Box<dyn std::e
                 claim.user,
                 score_cutoff_block,
                 MAX_LOG_RANGE,
-                LOG_RESULT_CAP,
             )
             .await?;
             raw_metrics.requests = raw_metrics.requests.saturating_add(metrics.requests);

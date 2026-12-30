@@ -743,7 +743,8 @@ async fn engine_batches_spent_scores_for_all_claimants() {
         .filter(|method| *method == "eth_call")
         .count();
     println!("two-claimant engine eth_call count: {count}");
-    assert_eq!(count, 35); // pool topology and payout policy share one aggregate
+    // Pool topology and payout policy share one aggregate, and so do all claimant balances.
+    assert_eq!(count, 33);
 }
 
 #[tokio::test]
@@ -1546,7 +1547,7 @@ async fn settlement_rules_are_pinned_to_the_config_version() {
     use sha3::{Digest, Keccak256};
     assert_eq!(
         usd8_settlement::config::CONFIG_VERSION,
-        "5.2.0",
+        "5.3.0",
         "re-pin the golden outputs below for the new rule set"
     );
     // Everything a rule change can move: payouts, rows, root and the config commitment.
@@ -1558,6 +1559,18 @@ async fn settlement_rules_are_pinned_to_the_config_version() {
             "configHash": artifact["configHash"],
             "root": artifact["root"],
             "poolPayouts": artifact["poolPayouts"],
+            "settlementInputHash": artifact["settlementInputHash"],
+            "settlementInputRows": artifact["settlementInputRows"],
+            "excludedPools": artifact["excludedPools"],
+        });
+        format!("0x{}", hex::encode(Keccak256::digest(pinned.to_string())))
+    }
+    /// The same without the config commitment, which also names the log range.
+    fn outputs(artifact: &Value) -> String {
+        let pinned = json!({
+            "root": artifact["root"],
+            "poolPayouts": artifact["poolPayouts"],
+            "claimSetHash": artifact["claimSetHash"],
             "settlementInputHash": artifact["settlementInputHash"],
             "settlementInputRows": artifact["settlementInputRows"],
             "excludedPools": artifact["excludedPools"],
@@ -1584,9 +1597,20 @@ async fn settlement_rules_are_pinned_to_the_config_version() {
             fingerprint(&circular.artifact(&circular_config, false)),
         ],
         [
-            "0x6fc26eb5c8ddc1e0c08fe142dbef050b039fa6a09fa73dfa648f2ce5b7560b3d",
-            "0xf37a4633d06e9fa9881656c5441e05371c873e95ff9e3be184b937cd4f3d6459",
+            "0x1fde89f387d2dea93cd7171a58bd6f40b34cc954dd2f8c087e9960b2449c3c84",
+            "0x63cd4b2846014b6315a30c02cf3a94554e433bcc0cc104019cf8f2efe680f2f5",
         ],
         "settlement output changed; bump CONFIG_VERSION and re-pin"
+    );
+    // Computed by the 5.2.0 code: 5.3.0 changed how history is read, not one result.
+    assert_eq!(
+        [
+            outputs(&baseline.artifact(&config, false)),
+            outputs(&circular.artifact(&circular_config, false)),
+        ],
+        [
+            "0x77b735df548a8a89780d4142e2a2d5a62c487364121c1f2e67c4fe7a2dabb091",
+            "0xe96e1167f40999aa8e7d992bbd57040a124f759f740e35252f580d21101c5920",
+        ]
     );
 }

@@ -19,7 +19,7 @@ def manifest():
                 "lambdaPolicyName": "LambdaPolicy", "janitorRole": "JanitorRole", "janitorPolicyName": "JanitorPolicy",
                 "lambdaFunction": "usd8-tee-job-api", "janitorFunction": "usd8-tee-janitor",
                 "lambdaEnvironment": {"USD8_JOB_BUCKET": "usd8-tee-jobs-919437049909-eu-central-1",
-                    "USD8_TEE_AMI_ID": "ami-123456789abcdef01", "USD8_TEE_INSTANCE_TYPE": "c6i.xlarge",
+                    "USD8_TEE_AMI_ID": "ami-123456789abcdef01", "USD8_TEE_INSTANCE_TYPE": "m6i.2xlarge",
                     "USD8_TEE_INSTANCE_PROFILE": "USD8TeeInstanceProfile",
                     "USD8_TEE_SUBNET_ID": "subnet-0d42339eecdaddbaa",
                     "USD8_TEE_SECURITY_GROUP_ID": "sg-0d93490bebb3d2251",

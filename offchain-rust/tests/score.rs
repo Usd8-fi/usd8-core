@@ -18,6 +18,8 @@ use usd8_settlement::chain::{
 use usd8_settlement::checkpoint::{BulkScoreSource, CheckpointError, CheckpointScoreSource};
 use usd8_settlement::rpc::{Rpc, RpcError, RpcMetrics};
 
+mod support;
+
 const TOKEN: &str = "0x0000000000000000000000000000000000001000";
 const ALICE: &str = "0x000000000000000000000000000000000000a11c";
 const BOB: &str = "0x000000000000000000000000000000000000b0b0";
@@ -116,7 +118,7 @@ impl Rpc for ScoreRpc {
                         .collect(),
                 ))
             }
-            "eth_call" => {
+            "eth_call" => support::dispatch(&params, |params| {
                 let data = params[0]["data"].as_str().unwrap();
                 let account_word = &data[data.len() - 40..];
                 let account = format!("0x{}", account_word.to_ascii_lowercase());
@@ -135,7 +137,7 @@ impl Rpc for ScoreRpc {
                     "0x{}",
                     hex::encode(IERC20::balanceOfCall::abi_encode_returns(&value))
                 )))
-            }
+            }),
             "eth_chainId" => Ok(json!(format!(
                 "0x{:x}",
                 self.chain_id.load(Ordering::Relaxed)
@@ -231,11 +233,10 @@ fn checkpoint_path() -> PathBuf {
 
 #[tokio::test]
 async fn raw_score_matches_rate_segment_golden_vector() {
-    let (alice, alice_metrics) =
-        earned_score_of(&rpc(), &cfg().scored_tokens, ka(ALICE), 10, 1000, 1000)
-            .await
-            .unwrap();
-    let (bob, _) = earned_score_of(&rpc(), &cfg().scored_tokens, ka(BOB), 10, 1000, 1000)
+    let (alice, alice_metrics) = earned_score_of(&rpc(), &cfg().scored_tokens, ka(ALICE), 10, 1000)
+        .await
+        .unwrap();
+    let (bob, _) = earned_score_of(&rpc(), &cfg().scored_tokens, ka(BOB), 10, 1000)
         .await
         .unwrap();
     assert_eq!(alice, BigUint::from(900u16));
@@ -253,12 +254,11 @@ async fn ephemeral_bulk_matches_raw_for_multiple_users_and_historical_rate_segme
         BTreeSet::from([ka(ALICE), ka(BOB), ka(ALICE)]),
         1,
         3,
-        1_000,
     )
     .await
     .unwrap();
     for user in [ka(ALICE), ka(BOB)] {
-        let (raw, _) = earned_score_of(rpc.as_ref(), &cfg().scored_tokens, user, 10, 1_000, 1_000)
+        let (raw, _) = earned_score_of(rpc.as_ref(), &cfg().scored_tokens, user, 10, 1_000)
             .await
             .unwrap();
         assert_eq!(bulk.gross_score_of(user).await.unwrap(), raw);
@@ -301,7 +301,6 @@ async fn ephemeral_bulk_request_count_excludes_pre_scoring_history() {
         BTreeSet::from([ka(ALICE)]),
         1,
         10,
-        1_000,
     )
     .await
     .unwrap();
@@ -332,7 +331,6 @@ async fn ephemeral_bulk_ignores_busy_blocks_unrelated_to_claimants() {
         10,
         BTreeSet::from([ka(ALICE)]),
         1,
-        1_000,
         1_000,
     )
     .await
@@ -366,7 +364,6 @@ async fn ephemeral_bulk_reconciles_every_tracked_balance_and_ignores_untracked_a
         BTreeSet::from([ka(ALICE)]),
         1,
         1_000,
-        1_000,
     )
     .await
     .err()
@@ -383,7 +380,7 @@ async fn authenticated_checkpoint_matches_raw_and_advances_once_per_token() {
     let rpc = Arc::new(rpc());
     let path = checkpoint_path();
     let key = [7u8; 32];
-    let first = CheckpointScoreSource::open(rpc.clone(), &cfg(), 6, &path, 1, &key, 1_000, 1_000)
+    let first = CheckpointScoreSource::open(rpc.clone(), &cfg(), 6, &path, 1, &key, 1_000)
         .await
         .unwrap();
     assert_eq!(
@@ -397,7 +394,7 @@ async fn authenticated_checkpoint_matches_raw_and_advances_once_per_token() {
     first.commit(&key).unwrap();
     assert!(path.exists());
 
-    let second = CheckpointScoreSource::open(rpc.clone(), &cfg(), 10, &path, 1, &key, 1_000, 1_000)
+    let second = CheckpointScoreSource::open(rpc.clone(), &cfg(), 10, &path, 1, &key, 1_000)
         .await
         .unwrap();
     assert_eq!(
@@ -412,7 +409,7 @@ async fn authenticated_checkpoint_matches_raw_and_advances_once_per_token() {
     assert_eq!(second.metadata.indexed_transfers, 1);
     second.commit(&key).unwrap();
 
-    let _same = CheckpointScoreSource::open(rpc.clone(), &cfg(), 10, &path, 1, &key, 1_000, 1_000)
+    let _same = CheckpointScoreSource::open(rpc.clone(), &cfg(), 10, &path, 1, &key, 1_000)
         .await
         .unwrap();
     assert_eq!(rpc.global_log_queries.load(Ordering::Relaxed), 2);
@@ -424,7 +421,7 @@ async fn checkpoint_tampering_fails_authentication_before_use() {
     let rpc = Arc::new(rpc());
     let path = checkpoint_path();
     let key = [9u8; 32];
-    let source = CheckpointScoreSource::open(rpc.clone(), &cfg(), 6, &path, 1, &key, 1_000, 1_000)
+    let source = CheckpointScoreSource::open(rpc.clone(), &cfg(), 6, &path, 1, &key, 1_000)
         .await
         .unwrap();
     source.commit(&key).unwrap();
@@ -432,7 +429,7 @@ async fn checkpoint_tampering_fails_authentication_before_use() {
     persisted["tokens"][TOKEN]["accounts"][ALICE]["completedNumerator"] =
         json!("999999999999999999999999");
     fs::write(&path, serde_json::to_vec(&persisted).unwrap()).unwrap();
-    let error = CheckpointScoreSource::open(rpc, &cfg(), 6, &path, 1, &key, 1_000, 1_000)
+    let error = CheckpointScoreSource::open(rpc, &cfg(), 6, &path, 1, &key, 1_000)
         .await
         .err()
         .unwrap();
@@ -469,25 +466,16 @@ async fn checkpoint_rejects_reorg_rollback_rate_edit_lock_and_wrong_chain() {
 
     let reorg_rpc = Arc::new(rpc());
     let reorg_path = checkpoint_path();
-    let reorg_source = CheckpointScoreSource::open(
-        reorg_rpc.clone(),
-        &cfg(),
-        6,
-        &reorg_path,
-        1,
-        &key,
-        1_000,
-        1_000,
-    )
-    .await
-    .unwrap();
+    let reorg_source =
+        CheckpointScoreSource::open(reorg_rpc.clone(), &cfg(), 6, &reorg_path, 1, &key, 1_000)
+            .await
+            .unwrap();
     reorg_source.commit(&key).unwrap();
     reorg_rpc.corrupt_block_hash.store(6, Ordering::Relaxed);
-    let error =
-        CheckpointScoreSource::open(reorg_rpc, &cfg(), 10, &reorg_path, 1, &key, 1_000, 1_000)
-            .await
-            .err()
-            .unwrap();
+    let error = CheckpointScoreSource::open(reorg_rpc, &cfg(), 10, &reorg_path, 1, &key, 1_000)
+        .await
+        .err()
+        .unwrap();
     assert!(
         matches!(error, CheckpointError::Invalid(message) if message.contains("block hash mismatch") && message.contains("at 6"))
     );
@@ -503,7 +491,6 @@ async fn checkpoint_rejects_reorg_rollback_rate_edit_lock_and_wrong_chain() {
         1,
         &key,
         1_000,
-        1_000,
     )
     .await
     .unwrap();
@@ -516,7 +503,6 @@ async fn checkpoint_rejects_reorg_rollback_rate_edit_lock_and_wrong_chain() {
         1,
         &key,
         1_000,
-        1_000,
     )
     .await
     .err()
@@ -526,19 +512,11 @@ async fn checkpoint_rejects_reorg_rollback_rate_edit_lock_and_wrong_chain() {
     );
     let mut edited = cfg();
     edited.scored_tokens[0].rates[0].rate += BigUint::from(1u8);
-    let rate_edit = CheckpointScoreSource::open(
-        lifecycle_rpc,
-        &edited,
-        10,
-        &lifecycle_path,
-        1,
-        &key,
-        1_000,
-        1_000,
-    )
-    .await
-    .err()
-    .unwrap();
+    let rate_edit =
+        CheckpointScoreSource::open(lifecycle_rpc, &edited, 10, &lifecycle_path, 1, &key, 1_000)
+            .await
+            .err()
+            .unwrap();
     assert!(
         matches!(rate_edit, CheckpointError::Invalid(message) if message.contains("rate history mismatch"))
     );
@@ -547,19 +525,11 @@ async fn checkpoint_rejects_reorg_rollback_rate_edit_lock_and_wrong_chain() {
     let lock_path = checkpoint_path();
     let lock_file = PathBuf::from(format!("{}.lock", lock_path.display()));
     fs::write(&lock_file, b"occupied").unwrap();
-    let locked = CheckpointScoreSource::open(
-        Arc::new(rpc()),
-        &cfg(),
-        6,
-        &lock_path,
-        1,
-        &key,
-        1_000,
-        1_000,
-    )
-    .await
-    .err()
-    .unwrap();
+    let locked =
+        CheckpointScoreSource::open(Arc::new(rpc()), &cfg(), 6, &lock_path, 1, &key, 1_000)
+            .await
+            .err()
+            .unwrap();
     assert!(matches!(locked, CheckpointError::Locked(_)));
     fs::remove_file(lock_file).unwrap();
 
@@ -573,7 +543,6 @@ async fn checkpoint_rejects_reorg_rollback_rate_edit_lock_and_wrong_chain() {
         &wrong_chain_path,
         1,
         &key,
-        1_000,
         1_000,
     )
     .await
@@ -594,34 +563,19 @@ async fn checkpoint_matches_raw_for_more_than_18_decimals() {
     .collect();
     let rpc = Arc::new(score_rpc(vec![transfer(ZERO, ALICE, 15, 1, 0)], balances));
     let config = score_config(19, 1_000_000_000_000_000_000, 1);
-    let (raw, _) = earned_score_of(
-        rpc.as_ref(),
-        &config.scored_tokens,
-        ka(ALICE),
-        10,
-        1_000,
-        1_000,
-    )
-    .await
-    .unwrap();
+    let (raw, _) = earned_score_of(rpc.as_ref(), &config.scored_tokens, ka(ALICE), 10, 1_000)
+        .await
+        .unwrap();
     assert_eq!(raw, BigUint::from(13u8));
     let path = checkpoint_path();
     let checkpoint =
-        CheckpointScoreSource::open(rpc.clone(), &config, 10, &path, 1, &[4u8; 32], 1_000, 1_000)
+        CheckpointScoreSource::open(rpc.clone(), &config, 10, &path, 1, &[4u8; 32], 1_000)
             .await
             .unwrap();
     assert_eq!(checkpoint.gross_score_of(ka(ALICE)).await.unwrap(), raw);
-    let bulk = BulkScoreSource::open(
-        rpc,
-        &config,
-        10,
-        BTreeSet::from([ka(ALICE)]),
-        1,
-        1_000,
-        1_000,
-    )
-    .await
-    .unwrap();
+    let bulk = BulkScoreSource::open(rpc, &config, 10, BTreeSet::from([ka(ALICE)]), 1, 1_000)
+        .await
+        .unwrap();
     assert_eq!(bulk.gross_score_of(ka(ALICE)).await.unwrap(), raw);
     let _ = fs::remove_file(path);
 }
@@ -636,34 +590,19 @@ async fn score_divides_once_after_summing_all_token_numerators() {
     .collect();
     let rpc = Arc::new(score_rpc(vec![transfer(ZERO, ALICE, 1, 1, 0)], balances));
     let config = score_config(18, 600_000_000_000_000_000, 2);
-    let (raw, _) = earned_score_of(
-        rpc.as_ref(),
-        &config.scored_tokens,
-        ka(ALICE),
-        2,
-        1_000,
-        1_000,
-    )
-    .await
-    .unwrap();
+    let (raw, _) = earned_score_of(rpc.as_ref(), &config.scored_tokens, ka(ALICE), 2, 1_000)
+        .await
+        .unwrap();
     assert_eq!(raw, BigUint::from(1u8));
     let path = checkpoint_path();
     let checkpoint =
-        CheckpointScoreSource::open(rpc.clone(), &config, 2, &path, 1, &[5u8; 32], 1_000, 1_000)
+        CheckpointScoreSource::open(rpc.clone(), &config, 2, &path, 1, &[5u8; 32], 1_000)
             .await
             .unwrap();
     assert_eq!(checkpoint.gross_score_of(ka(ALICE)).await.unwrap(), raw);
-    let bulk = BulkScoreSource::open(
-        rpc,
-        &config,
-        2,
-        BTreeSet::from([ka(ALICE)]),
-        1,
-        1_000,
-        1_000,
-    )
-    .await
-    .unwrap();
+    let bulk = BulkScoreSource::open(rpc, &config, 2, BTreeSet::from([ka(ALICE)]), 1, 1_000)
+        .await
+        .unwrap();
     assert_eq!(bulk.gross_score_of(ka(ALICE)).await.unwrap(), raw);
     let _ = fs::remove_file(path);
 }

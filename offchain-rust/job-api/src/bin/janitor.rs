@@ -75,12 +75,9 @@ async fn handle(janitor: Arc<Janitor>, _event: LambdaEvent<Value>) -> Result<Val
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     let region = env::var("AWS_REGION")?;
-    let ttl_secs = env::var("USD8_TEE_MAX_AGE_SECONDS")
-        .unwrap_or_else(|_| "1800".to_owned())
-        .parse::<i64>()?;
-    if !(300..=86_400).contains(&ttl_secs) {
-        return Err("USD8_TEE_MAX_AGE_SECONDS must be between 300 and 86400".into());
-    }
+    let ttl_secs =
+        usd8_tee_job_api::job_ttl_seconds(env::var("USD8_TEE_MAX_AGE_SECONDS").ok().as_deref())?
+            .try_into()?;
     let sdk = aws_config::defaults(aws_config::BehaviorVersion::latest())
         .region(Region::new(region))
         .load()

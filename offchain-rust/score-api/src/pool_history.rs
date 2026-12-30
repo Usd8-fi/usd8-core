@@ -6,6 +6,7 @@
 //! UTC day on the server (free RPC first, paid fallback after) and the site replays it with
 //! its existing math. Display only: nothing here feeds claims or settlement.
 
+use crate::SCORE_LOG_RANGE;
 use alloy_primitives::{Address as AlloyAddress, B256, U256};
 use alloy_sol_types::{SolEvent, sol};
 use futures_util::{StreamExt, TryStreamExt, stream};
@@ -19,8 +20,7 @@ use usd8_settlement::abi::IRegistry;
 use usd8_settlement::chain::{
     BlockAnchor, ChainError, assert_contract_code_at, block_by_number, contract_call,
 };
-use usd8_settlement::config::LOG_RESULT_CAP;
-use usd8_settlement::rpc::{LogFilter, LogRange, Rpc, RpcError, RpcLog, get_logs};
+use usd8_settlement::rpc::{LogFilter, Rpc, RpcError, RpcLog, get_logs};
 
 /// Bump when the response shape changes so stale cached rows are recomputed.
 pub const POOL_HISTORY_VERSION: u32 = 1;
@@ -266,8 +266,7 @@ async fn pool_history_at<R: Rpc + ?Sized>(
         &pool_event_filter(pool),
         start_block + 1,
         reference.number,
-        LogRange::Adaptive,
-        LOG_RESULT_CAP,
+        SCORE_LOG_RANGE,
     )
     .await?;
     if logs.len() > MAX_EVENTS_PER_POOL {

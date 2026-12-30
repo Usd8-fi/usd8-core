@@ -1,8 +1,9 @@
 use crate::Address;
 use crate::chain::{
-    ChainError, IncidentConfig, RatePoint, ScoredToken, balance_of_at, block_by_number, chain_id,
-    erc20_transfers, erc20_transfers_for_accounts,
+    ChainError, IncidentConfig, RatePoint, ScoredToken, balance_of_at, balances_at,
+    block_by_number, chain_id, erc20_transfers, erc20_transfers_for_accounts,
 };
+use crate::config::RESCAN_LOG_RANGE;
 use crate::rpc::{LogMetrics, Rpc};
 use hmac::{Hmac, Mac};
 use num_bigint::BigUint;
@@ -46,6 +47,9 @@ pub enum CheckpointError {
     Authentication(String),
     #[error("invalid score checkpoint: {0}")]
     Invalid(String),
+    /// The replayed history disagrees with chain state.
+    #[error("invalid score checkpoint: {0}")]
+    ReplayMismatch(String),
     #[error("score checkpoint is locked by another process: {0}")]
     Locked(PathBuf),
 }
@@ -613,7 +617,7 @@ fn apply_transfer_delta(
             token.decimals,
         )
         .map_err(|error| match error {
-            ScoreCoreError::BalanceUnderflow { .. } => CheckpointError::Invalid(format!(
+            ScoreCoreError::BalanceUnderflow { .. } => CheckpointError::ReplayMismatch(format!(
                 "Transfer index produced negative balance for {address} at block {block}"
             )),
             other => core(other),
@@ -622,13 +626,16 @@ fn apply_transfer_delta(
     Ok(())
 }
 
+/// Request windows replayed together: enough to use every connection, while an unfiltered
+/// history still never has to fit in memory at once.
+const WINDOWS_PER_SLICE: u64 = 16;
+
 async fn advance_token<R: Rpc + ?Sized>(
     rpc: &R,
     scored: &ScoredToken,
     token: &mut TokenState,
     target_block: u64,
     max_range: u64,
-    result_cap: usize,
     tracked_accounts: Option<&BTreeSet<Address>>,
 ) -> Result<(usize, LogMetrics), CheckpointError> {
     if target_block < token.cursor_block {
@@ -650,7 +657,9 @@ async fn advance_token<R: Rpc + ?Sized>(
     let mut metrics = LogMetrics::default();
     let mut slice_from = token.cursor_block + 1;
     while slice_from <= target_block {
-        let slice_to = slice_from.saturating_add(max_range - 1).min(target_block);
+        let slice_to = slice_from
+            .saturating_add(max_range.saturating_mul(WINDOWS_PER_SLICE) - 1)
+            .min(target_block);
         let (transfers, slice_metrics) = if let Some(accounts) = tracked_accounts {
             erc20_transfers_for_accounts(
                 rpc,
@@ -659,19 +668,10 @@ async fn advance_token<R: Rpc + ?Sized>(
                 slice_from,
                 slice_to,
                 max_range,
-                result_cap,
             )
             .await?
         } else {
-            erc20_transfers(
-                rpc,
-                scored.token,
-                slice_from,
-                slice_to,
-                max_range,
-                result_cap,
-            )
-            .await?
+            erc20_transfers(rpc, scored.token, slice_from, slice_to, max_range).await?
         };
         indexed_transfers = indexed_transfers.saturating_add(transfers.len());
         metrics = merge_metrics(metrics, slice_metrics);
@@ -722,7 +722,6 @@ impl<R: Rpc + ?Sized> CheckpointScoreSource<R> {
         expected_chain_id: u64,
         integrity_key: &[u8],
         max_range: u64,
-        result_cap: usize,
     ) -> Result<Self, CheckpointError> {
         if integrity_key.len() < 32 {
             return Err(CheckpointError::Invalid(
@@ -788,16 +787,8 @@ impl<R: Rpc + ?Sized> CheckpointScoreSource<R> {
                     scored.token
                 ))
             })?;
-            let (count, metrics) = advance_token(
-                rpc.as_ref(),
-                scored,
-                token,
-                as_of_block,
-                max_range,
-                result_cap,
-                None,
-            )
-            .await?;
+            let (count, metrics) =
+                advance_token(rpc.as_ref(), scored, token, as_of_block, max_range, None).await?;
             indexed_transfers = indexed_transfers.saturating_add(count);
             log_metrics = merge_metrics(log_metrics, metrics);
         }
@@ -865,7 +856,8 @@ pub struct BulkScoreSource<R: Rpc + ?Sized> {
 }
 
 impl<R: Rpc + ?Sized> BulkScoreSource<R> {
-    #[allow(clippy::too_many_arguments)]
+    /// Replays every tracked account and requires the exact on-chain balances. A mismatch is
+    /// read once more in small ranges, in case the provider dropped logs.
     pub async fn open(
         rpc: Arc<R>,
         config: &IncidentConfig,
@@ -873,7 +865,32 @@ impl<R: Rpc + ?Sized> BulkScoreSource<R> {
         tracked_accounts: BTreeSet<Address>,
         expected_chain_id: u64,
         max_range: u64,
-        result_cap: usize,
+    ) -> Result<Self, CheckpointError> {
+        let read = |range| {
+            Self::open_once(
+                rpc.clone(),
+                config,
+                as_of_block,
+                tracked_accounts.clone(),
+                expected_chain_id,
+                range,
+            )
+        };
+        match read(max_range).await {
+            Err(CheckpointError::ReplayMismatch(_)) if max_range > RESCAN_LOG_RANGE => {
+                read(RESCAN_LOG_RANGE).await
+            }
+            result => result,
+        }
+    }
+
+    async fn open_once(
+        rpc: Arc<R>,
+        config: &IncidentConfig,
+        as_of_block: u64,
+        tracked_accounts: BTreeSet<Address>,
+        expected_chain_id: u64,
+        max_range: u64,
     ) -> Result<Self, CheckpointError> {
         if tracked_accounts.iter().any(Address::is_zero) {
             return Err(CheckpointError::Invalid(
@@ -917,18 +934,21 @@ impl<R: Rpc + ?Sized> BulkScoreSource<R> {
                     scored.token
                 ))
             })?;
-            let mut accounts = BTreeMap::new();
-            for user in &tracked_accounts {
-                accounts.insert(
-                    *user,
-                    AccountState {
-                        balance: balance_of_at(rpc.as_ref(), scored.token, *user, scoring_start)
-                            .await?,
-                        last_block: scoring_start,
-                        ..AccountState::default()
-                    },
-                );
-            }
+            let accounts =
+                balances_at(rpc.as_ref(), scored.token, &tracked_accounts, scoring_start)
+                    .await?
+                    .into_iter()
+                    .map(|(user, balance)| {
+                        (
+                            user,
+                            AccountState {
+                                balance,
+                                last_block: scoring_start,
+                                ..AccountState::default()
+                            },
+                        )
+                    })
+                    .collect();
             state.tokens.insert(
                 scored.token,
                 TokenState {
@@ -948,7 +968,6 @@ impl<R: Rpc + ?Sized> BulkScoreSource<R> {
                 token,
                 as_of_block,
                 max_range,
-                result_cap,
                 Some(&tracked_accounts),
             )
             .await?;
@@ -959,15 +978,15 @@ impl<R: Rpc + ?Sized> BulkScoreSource<R> {
             let token = state.tokens.get(token_address).ok_or_else(|| {
                 CheckpointError::Invalid(format!("missing token {token_address}"))
             })?;
-            for user in &tracked_accounts {
+            let balances =
+                balances_at(rpc.as_ref(), *token_address, &tracked_accounts, as_of_block).await?;
+            for (user, actual) in balances {
                 let indexed = token
                     .accounts
-                    .get(user)
+                    .get(&user)
                     .map_or_else(|| BigUint::from(0u8), |account| account.balance.clone());
-                let actual =
-                    balance_of_at(rpc.as_ref(), *token_address, *user, as_of_block).await?;
                 if actual != indexed {
-                    return Err(CheckpointError::Invalid(format!(
+                    return Err(CheckpointError::ReplayMismatch(format!(
                         "unsupported token balance semantics for {token_address}: indexed balance {indexed}, balanceOf({user}) at block {as_of_block} is {actual}"
                     )));
                 }

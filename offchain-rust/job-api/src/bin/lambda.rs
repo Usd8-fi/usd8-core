@@ -993,9 +993,8 @@ async fn main() -> Result<(), Error> {
     let secret = BASE64
         .decode(required("USD8_JOB_HMAC_KEY_B64")?)
         .map_err(|_| "USD8_JOB_HMAC_KEY_B64 is not valid base64")?;
-    let job_ttl_seconds = env::var("USD8_TEE_MAX_AGE_SECONDS")
-        .unwrap_or_else(|_| "1800".to_owned())
-        .parse::<u64>()?;
+    let job_ttl_seconds =
+        usd8_tee_job_api::job_ttl_seconds(env::var("USD8_TEE_MAX_AGE_SECONDS").ok().as_deref())?;
     let capability_ttl_seconds = capability_ttl_seconds(job_ttl_seconds)?;
     let sdk = aws_config::defaults(aws_config::BehaviorVersion::latest())
         .region(Region::new(region.clone()))

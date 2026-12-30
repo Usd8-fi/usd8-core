@@ -856,9 +856,9 @@ fn acceptance_log() -> Value {
 #[tokio::test]
 async fn historical_search_request_budget_exhaustion_is_unavailable() {
     let rpc = OldIncidentRpc {
-        head: 1_000_000,
+        head: 100_000_000,
         empty: true,
-        bound: 10_000_000,
+        bound: 900_000_000,
         calls: Mutex::new(vec![]),
     };
     let e = verify_for_promotion(&rpc, &policy(), "1", &fixture())
@@ -1034,7 +1034,7 @@ async fn old_incident_accepts_first_chunk_without_scanning_distant_head() {
         assert!(calls.len() < 100);
         assert_eq!(
             logs[0].1[0]["toBlock"],
-            if bound == 210 { "0x15" } else { "0x3f6" }
+            if bound == 210 { "0x15" } else { "0x186ae" }
         );
     }
 }

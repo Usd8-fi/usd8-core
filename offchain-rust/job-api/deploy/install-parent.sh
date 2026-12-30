@@ -14,8 +14,8 @@ chmod 0444 /opt/usd8/release.env
 install -m 0444 "$(dirname "$0")/usd8-tee-job.service" /etc/systemd/system/usd8-tee-job.service
 cat > /etc/nitro_enclaves/allocator.yaml <<'EOF'
 ---
-memory_mib: 3072
-cpu_count: 2
+memory_mib: 24576
+cpu_count: 6
 EOF
 # The fixed Rust parent owns both vsock proxies; do not install an independent
 # proxy allowlist that can drift from the build-pinned parent binary.

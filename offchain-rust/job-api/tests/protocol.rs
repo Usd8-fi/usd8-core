@@ -1,7 +1,7 @@
 use usd8_tee_job_api::{
     CanonicalOpenRequest, CanonicalRequest, CanonicalSettlementRequest, JobPaths, StoredRequest,
     canonicalize_open_request, canonicalize_request, derive_job_id, enclave_timeout_seconds,
-    parent_timeout_seconds, stored_request_is_live, verify_job_request_binding,
+    job_ttl_seconds, parent_timeout_seconds, stored_request_is_live, verify_job_request_binding,
 };
 
 const REGISTRY: &str = "0x1111111111111111111111111111111111111111";
@@ -15,10 +15,26 @@ fn request_timeouts_are_kind_specific_and_bounded() {
         REGISTRY,
     )
     .unwrap();
-    assert_eq!(enclave_timeout_seconds(&settlement), 1_100);
-    assert_eq!(parent_timeout_seconds(&settlement), 1_200);
+    assert_eq!(enclave_timeout_seconds(&settlement), 7_200);
+    assert_eq!(parent_timeout_seconds(&settlement), 7_500);
     assert_eq!(enclave_timeout_seconds(&open), 300);
     assert_eq!(parent_timeout_seconds(&open), 360);
+
+    // enclave < parent < systemd unit < worker lifetime, so the inner limit reports first.
+    let unit = include_str!("../deploy/usd8-tee-job.service");
+    let minutes = unit
+        .lines()
+        .find_map(|line| line.strip_prefix("TimeoutStartSec=")?.strip_suffix("min"))
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!(parent_timeout_seconds(&settlement) < minutes * 60);
+    assert!(minutes * 60 < job_ttl_seconds(None).unwrap());
+    assert_eq!(job_ttl_seconds(None), Ok(9_000));
+    assert_eq!(job_ttl_seconds(Some("8400")), Ok(8_400));
+    for bad in ["1800", "8399", "86401", "", "2h"] {
+        assert!(job_ttl_seconds(Some(bad)).is_err(), "{bad}");
+    }
 }
 
 #[test]

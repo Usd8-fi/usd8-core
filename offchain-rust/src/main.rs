@@ -500,9 +500,10 @@ async fn prepare_settlement(
         HttpRpc::new(
             &rpc_url,
             drpc_key.as_deref(),
-            options.timeout_ms.unwrap_or(30_000),
+            options.timeout_ms.unwrap_or(60_000),
         )
-        .map_err(|error| fatal(error.to_string()))?,
+        .map_err(|error| fatal(error.to_string()))?
+        .with_settlement_limits(),
     );
     let score_mode = if options.bulk_score {
         ScoreMode::Bulk

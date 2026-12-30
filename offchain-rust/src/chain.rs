@@ -1,15 +1,14 @@
 use crate::abi::{
     IAggregatorV3, IDefiInsurance, IERC20, IERC1155, IMulticall3, IRegistry, ISingleAssetCoverPool,
 };
-use crate::config::BootstrapConfig;
+use crate::config::{BootstrapConfig, RESCAN_LOG_RANGE};
 use crate::engine::is_circular_pool;
 use crate::incident_open::MAX_INCIDENT_OPEN_SAMPLES;
-use crate::rpc::{
-    LogFilter, LogMetrics, LogRange, Rpc, RpcError, RpcLog, get_logs, get_logs_chunked,
-};
+use crate::rpc::{LogFilter, LogMetrics, Rpc, RpcError, RpcLog, get_logs};
 use crate::{Address, ClaimEvent, EventKind};
 use alloy_primitives::{Address as AlloyAddress, B256, Bytes, U256, address};
 use alloy_sol_types::{SolCall, SolEvent};
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 use num_bigint::BigUint;
 use num_traits::ToPrimitive;
 use serde_json::{Value, json};
@@ -760,6 +759,73 @@ pub async fn erc1155_balance_of_at<R: Rpc + ?Sized>(
     )
     .await?;
     Ok(u256_to_big(value))
+}
+
+/// `balanceOf` for every account at one block, in Multicall3 batches.
+pub async fn balances_at<R: Rpc + ?Sized>(
+    rpc: &R,
+    token: Address,
+    accounts: &BTreeSet<Address>,
+    block_number: u64,
+) -> Result<BTreeMap<Address, BigUint>, ChainError> {
+    let calls = accounts
+        .iter()
+        .map(|account| {
+            read_call(
+                token,
+                IERC20::balanceOfCall {
+                    account: to_alloy(*account),
+                },
+            )
+        })
+        .collect();
+    let reads = aggregate_reads(rpc, calls, block_number).await?;
+    accounts
+        .iter()
+        .copied()
+        .zip(reads)
+        .map(|(account, data)| {
+            Ok((
+                account,
+                u256_to_big(decode_read::<IERC20::balanceOfCall>(&data)?),
+            ))
+        })
+        .collect()
+}
+
+/// ERC-1155 `balanceOf` for every account at one block, in Multicall3 batches.
+pub async fn erc1155_balances_at<R: Rpc + ?Sized>(
+    rpc: &R,
+    collection: Address,
+    accounts: &BTreeSet<Address>,
+    id: &BigUint,
+    block_number: u64,
+) -> Result<BTreeMap<Address, BigUint>, ChainError> {
+    let id = big_to_u256(id, "ERC1155 id")?;
+    let calls = accounts
+        .iter()
+        .map(|account| {
+            read_call(
+                collection,
+                IERC1155::balanceOfCall {
+                    account: to_alloy(*account),
+                    id,
+                },
+            )
+        })
+        .collect();
+    let reads = aggregate_reads(rpc, calls, block_number).await?;
+    accounts
+        .iter()
+        .copied()
+        .zip(reads)
+        .map(|(account, data)| {
+            Ok((
+                account,
+                u256_to_big(decode_read::<IERC1155::balanceOfCall>(&data)?),
+            ))
+        })
+        .collect()
 }
 
 pub async fn spent_score_at<R: Rpc + ?Sized>(
@@ -1516,7 +1582,6 @@ pub async fn read_input_events<R: Rpc + ?Sized>(
     from_block: u64,
     to_block: u64,
     max_range: u64,
-    result_cap: usize,
 ) -> Result<(Vec<ClaimEvent>, LogMetrics), ChainError> {
     let registration_filter = LogFilter {
         address: defi_insurance.to_string(),
@@ -1526,15 +1591,8 @@ pub async fn read_input_events<R: Rpc + ?Sized>(
             uint_topic(incident_id, "incidentId")?,
         ],
     };
-    let (registration_logs, registration_metrics) = get_logs_chunked(
-        rpc,
-        &registration_filter,
-        from_block,
-        to_block,
-        max_range,
-        result_cap,
-    )
-    .await?;
+    let (registration_logs, registration_metrics) =
+        get_logs(rpc, &registration_filter, from_block, to_block, max_range).await?;
     let mut claim_ids = HashSet::with_capacity(registration_logs.len());
     let mut events = Vec::with_capacity(registration_logs.len());
     for log in registration_logs {
@@ -1558,15 +1616,8 @@ pub async fn read_input_events<R: Rpc + ?Sized>(
         address: defi_insurance.to_string(),
         topics: vec![topic_hash(IDefiInsurance::ClaimCancelled::SIGNATURE_HASH)],
     };
-    let (cancellation_logs, cancellation_metrics) = get_logs_chunked(
-        rpc,
-        &cancellation_filter,
-        from_block,
-        to_block,
-        max_range,
-        result_cap,
-    )
-    .await?;
+    let (cancellation_logs, cancellation_metrics) =
+        get_logs(rpc, &cancellation_filter, from_block, to_block, max_range).await?;
     for log in cancellation_logs {
         let decoded = decode_event::<IDefiInsurance::ClaimCancelled>(&log)?;
         let claim_id = u256_to_big(decoded.claimId);
@@ -1589,6 +1640,9 @@ pub async fn read_input_events<R: Rpc + ?Sized>(
         merge_log_metrics(registration_metrics, cancellation_metrics),
     ))
 }
+
+/// Account filters read together. The transport still bounds requests in flight.
+const ACCOUNT_FILTERS_AT_ONCE: usize = 8;
 
 #[derive(Default)]
 struct NetDelta {
@@ -1637,7 +1691,17 @@ fn apply_deltas(
     Ok((minimum, balance))
 }
 
-#[allow(clippy::too_many_arguments)] // Historical range and provider completeness policy are independent inputs.
+/// Whether to repeat a read in small ranges: the replayed history disagrees with chain
+/// state, which is what logs silently dropped by the provider look like.
+pub fn should_rescan(error: &ChainError, max_range: u64) -> bool {
+    max_range > RESCAN_LOG_RANGE
+        && matches!(
+            error,
+            ChainError::ReplayUnderflow { .. } | ChainError::BalanceReplayMismatch { .. }
+        )
+}
+
+/// Lowest balance each account held in `from_block..=to_block`.
 pub async fn min_balances_over<R: Rpc + ?Sized>(
     rpc: &R,
     token: Address,
@@ -1645,58 +1709,85 @@ pub async fn min_balances_over<R: Rpc + ?Sized>(
     from_block: u64,
     to_block: u64,
     max_range: u64,
-    result_cap: usize,
 ) -> Result<(BTreeMap<Address, BigUint>, LogMetrics), ChainError> {
-    let mut starting_balances = BTreeMap::new();
-    for account in accounts {
-        starting_balances.insert(
-            *account,
-            balance_of_at(rpc, token, *account, from_block).await?,
-        );
+    let read = |range| min_balances_once(rpc, token, accounts, from_block, to_block, range);
+    match read(max_range).await {
+        Err(error) if should_rescan(&error, max_range) => read(RESCAN_LOG_RANGE).await,
+        result => result,
     }
+}
+
+async fn min_balances_once<R: Rpc + ?Sized>(
+    rpc: &R,
+    token: Address,
+    accounts: &BTreeSet<Address>,
+    from_block: u64,
+    to_block: u64,
+    max_range: u64,
+) -> Result<(BTreeMap<Address, BigUint>, LogMetrics), ChainError> {
+    let starting_balances = balances_at(rpc, token, accounts, from_block).await?;
     if to_block <= from_block {
         return Ok((starting_balances, LogMetrics::default()));
     }
 
-    let (transfers, metrics) = erc20_transfers_for_accounts(
-        rpc,
-        token,
-        accounts,
-        from_block + 1,
-        to_block,
-        max_range,
-        result_cap,
-    )
-    .await?;
-    let mut account_deltas = BTreeMap::<Address, BTreeMap<(u64, u64), NetDelta>>::new();
+    let (transfers, metrics) =
+        erc20_transfers_for_accounts(rpc, token, accounts, from_block + 1, to_block, max_range)
+            .await?;
+    let mut deltas = AccountDeltas::new();
     for transfer in transfers {
         let position = (transfer.block_number, transfer.log_index);
-        if accounts.contains(&transfer.from) {
-            let delta = account_deltas
-                .entry(transfer.from)
-                .or_default()
-                .entry(position)
-                .or_default();
-            delta.outflow += &transfer.value;
-        }
-        if accounts.contains(&transfer.to) {
-            let delta = account_deltas
-                .entry(transfer.to)
-                .or_default()
-                .entry(position)
-                .or_default();
-            delta.inflow += &transfer.value;
-        }
+        add_account_deltas(
+            &mut deltas,
+            accounts,
+            position,
+            transfer.from,
+            transfer.to,
+            &transfer.value,
+        );
     }
+    let ending_balances = balances_at(rpc, token, accounts, to_block).await?;
+    let minimums = replay_minimums(token, starting_balances, deltas, &ending_balances, to_block)?;
+    Ok((minimums, metrics))
+}
 
+type AccountDeltas = BTreeMap<Address, BTreeMap<(u64, u64), NetDelta>>;
+
+fn add_account_deltas(
+    deltas: &mut AccountDeltas,
+    accounts: &BTreeSet<Address>,
+    position: (u64, u64),
+    from: Address,
+    to: Address,
+    value: &BigUint,
+) {
+    if accounts.contains(&from) {
+        let account = deltas.entry(from).or_default();
+        account.entry(position).or_default().outflow += value;
+    }
+    if accounts.contains(&to) {
+        let account = deltas.entry(to).or_default();
+        account.entry(position).or_default().inflow += value;
+    }
+}
+
+/// Replays every account from its starting balance and requires the exact ending balance.
+fn replay_minimums(
+    asset: Address,
+    starting_balances: BTreeMap<Address, BigUint>,
+    mut deltas: AccountDeltas,
+    ending_balances: &BTreeMap<Address, BigUint>,
+    to_block: u64,
+) -> Result<BTreeMap<Address, BigUint>, ChainError> {
     let mut minimums = BTreeMap::new();
     for (account, starting_balance) in starting_balances {
-        let deltas = account_deltas.remove(&account).unwrap_or_default();
-        let (minimum, replayed) = apply_deltas(token, starting_balance, deltas)?;
-        let actual = balance_of_at(rpc, token, account, to_block).await?;
+        let account_deltas = deltas.remove(&account).unwrap_or_default();
+        let (minimum, replayed) = apply_deltas(asset, starting_balance, account_deltas)?;
+        let actual = ending_balances.get(&account).cloned().ok_or_else(|| {
+            ChainError::InvalidConfiguration("missing ending account balance".to_owned())
+        })?;
         if actual != replayed {
             return Err(ChainError::BalanceReplayMismatch {
-                asset: token,
+                asset,
                 replayed,
                 actual,
                 block: to_block,
@@ -1704,7 +1795,7 @@ pub async fn min_balances_over<R: Rpc + ?Sized>(
         }
         minimums.insert(account, minimum);
     }
-    Ok((minimums, metrics))
+    Ok(minimums)
 }
 
 pub async fn min_balance_over<R: Rpc + ?Sized>(
@@ -1714,13 +1805,10 @@ pub async fn min_balance_over<R: Rpc + ?Sized>(
     from_block: u64,
     to_block: u64,
     max_range: u64,
-    result_cap: usize,
 ) -> Result<(BigUint, LogMetrics), ChainError> {
     let accounts = BTreeSet::from([account]);
-    let (mut minimums, metrics) = min_balances_over(
-        rpc, token, &accounts, from_block, to_block, max_range, result_cap,
-    )
-    .await?;
+    let (mut minimums, metrics) =
+        min_balances_over(rpc, token, &accounts, from_block, to_block, max_range).await?;
     let minimum = minimums.remove(&account).ok_or_else(|| {
         ChainError::InvalidConfiguration("missing replayed account minimum".to_owned())
     })?;
@@ -1740,117 +1828,82 @@ fn values_for_id(ids: &[U256], values: &[U256], wanted: U256) -> Result<BigUint,
         }))
 }
 
-#[allow(clippy::too_many_arguments)] // Historical range and provider completeness policy are independent inputs.
-pub async fn min_erc1155_balance_over<R: Rpc + ?Sized>(
+/// Lowest ERC-1155 balance of `id` each account held in `from_block..=to_block`.
+///
+/// One log query covers every account, so the cost does not grow with the number of claims.
+/// Per-account queries let a few dozen cheap booster claims exhaust the settlement deadline.
+pub async fn min_erc1155_balances_over<R: Rpc + ?Sized>(
     rpc: &R,
     collection: Address,
-    account: Address,
+    accounts: &BTreeSet<Address>,
     id: &BigUint,
     from_block: u64,
     to_block: u64,
     max_range: u64,
-    result_cap: usize,
-) -> Result<(BigUint, LogMetrics), ChainError> {
-    let starting_balance = erc1155_balance_of_at(rpc, collection, account, id, from_block).await?;
-    if to_block <= from_block {
-        return Ok((starting_balance, LogMetrics::default()));
+) -> Result<(BTreeMap<Address, BigUint>, LogMetrics), ChainError> {
+    let read = |range| {
+        min_erc1155_balances_once(rpc, collection, accounts, id, from_block, to_block, range)
+    };
+    match read(max_range).await {
+        Err(error) if should_rescan(&error, max_range) => read(RESCAN_LOG_RANGE).await,
+        result => result,
     }
-    let from_topic = address_topic(account);
-    let to_topic = address_topic(account);
-    let queries = [
-        (
-            LogFilter {
-                address: collection.to_string(),
-                topics: vec![
-                    topic_hash(IERC1155::TransferSingle::SIGNATURE_HASH),
-                    Value::Null,
-                    from_topic.clone(),
-                ],
-            },
-            false,
-            false,
-        ),
-        (
-            LogFilter {
-                address: collection.to_string(),
-                topics: vec![
-                    topic_hash(IERC1155::TransferSingle::SIGNATURE_HASH),
-                    Value::Null,
-                    Value::Null,
-                    to_topic.clone(),
-                ],
-            },
-            true,
-            false,
-        ),
-        (
-            LogFilter {
-                address: collection.to_string(),
-                topics: vec![
-                    topic_hash(IERC1155::TransferBatch::SIGNATURE_HASH),
-                    Value::Null,
-                    from_topic,
-                ],
-            },
-            false,
-            true,
-        ),
-        (
-            LogFilter {
-                address: collection.to_string(),
-                topics: vec![
-                    topic_hash(IERC1155::TransferBatch::SIGNATURE_HASH),
-                    Value::Null,
-                    Value::Null,
-                    to_topic,
-                ],
-            },
-            true,
-            true,
-        ),
-    ];
+}
+
+async fn min_erc1155_balances_once<R: Rpc + ?Sized>(
+    rpc: &R,
+    collection: Address,
+    accounts: &BTreeSet<Address>,
+    id: &BigUint,
+    from_block: u64,
+    to_block: u64,
+    max_range: u64,
+) -> Result<(BTreeMap<Address, BigUint>, LogMetrics), ChainError> {
+    let starting_balances = erc1155_balances_at(rpc, collection, accounts, id, from_block).await?;
+    if accounts.is_empty() || to_block <= from_block {
+        return Ok((starting_balances, LogMetrics::default()));
+    }
+    let single = topic_hash(IERC1155::TransferSingle::SIGNATURE_HASH);
+    let batch = topic_hash(IERC1155::TransferBatch::SIGNATURE_HASH);
+    let filter = LogFilter {
+        address: collection.to_string(),
+        topics: vec![Value::Array(vec![single.clone(), batch])],
+    };
+    let (logs, metrics) = get_logs(rpc, &filter, from_block + 1, to_block, max_range).await?;
     let wanted = big_to_u256(id, "ERC1155 id")?;
-    let mut deltas = BTreeMap::new();
-    let mut metrics = LogMetrics::default();
-    for (filter, inflow, batch) in queries {
-        let (logs, query_metrics) = get_logs_chunked(
-            rpc,
-            &filter,
-            from_block + 1,
-            to_block,
-            max_range,
-            result_cap,
-        )
-        .await?;
-        metrics = merge_log_metrics(metrics, query_metrics);
-        for log in logs {
-            let value = if batch {
-                let event = decode_event::<IERC1155::TransferBatch>(&log)?;
-                values_for_id(&event.ids, &event.values, wanted)?
+    let mut deltas = AccountDeltas::new();
+    for log in &logs {
+        let (from, to, value) = if log.topics.first().map(String::as_str) == single.as_str() {
+            let event = decode_event::<IERC1155::TransferSingle>(log)?;
+            let value = if event.id == wanted {
+                u256_to_big(event.value)
             } else {
-                let event = decode_event::<IERC1155::TransferSingle>(&log)?;
-                if event.id == wanted {
-                    u256_to_big(event.value)
-                } else {
-                    BigUint::from(0u8)
-                }
+                BigUint::from(0u8)
             };
-            if value != BigUint::from(0u8) {
-                add_delta(&mut deltas, &log, value, inflow);
-            }
-        }
+            (event.from, event.to, value)
+        } else {
+            let event = decode_event::<IERC1155::TransferBatch>(log)?;
+            let value = values_for_id(&event.ids, &event.values, wanted)?;
+            (event.from, event.to, value)
+        };
+        add_account_deltas(
+            &mut deltas,
+            accounts,
+            (log.block_number, log.log_index),
+            from_alloy(from),
+            from_alloy(to),
+            &value,
+        );
     }
-    let (minimum, replayed) = apply_deltas(collection, starting_balance, deltas)?;
-    let actual = erc1155_balance_of_at(rpc, collection, account, id, to_block).await?;
-    if actual != replayed {
-        return Err(ChainError::BalanceReplayMismatch {
-            asset: collection,
-            replayed,
-            actual,
-            block: to_block,
-        });
-    }
-    Ok((minimum, metrics))
+    let ending_balances = erc1155_balances_at(rpc, collection, accounts, id, to_block).await?;
+    let minimums = replay_minimums(
+        collection,
+        starting_balances,
+        deltas,
+        &ending_balances,
+        to_block,
+    )?;
+    Ok((minimums, metrics))
 }
 
 pub async fn token_block_integral<R: Rpc + ?Sized>(
@@ -1860,7 +1913,6 @@ pub async fn token_block_integral<R: Rpc + ?Sized>(
     from_block: u64,
     to_block: u64,
     max_range: u64,
-    result_cap: usize,
 ) -> Result<(BigUint, LogMetrics), ChainError> {
     if to_block <= from_block {
         return Ok((BigUint::from(0u8), LogMetrics::default()));
@@ -1881,24 +1933,10 @@ pub async fn token_block_integral<R: Rpc + ?Sized>(
             address_topic(account),
         ],
     };
-    let (outgoing, outgoing_metrics) = get_logs_chunked(
-        rpc,
-        &from_filter,
-        from_block + 1,
-        to_block,
-        max_range,
-        result_cap,
-    )
-    .await?;
-    let (incoming, incoming_metrics) = get_logs_chunked(
-        rpc,
-        &to_filter,
-        from_block + 1,
-        to_block,
-        max_range,
-        result_cap,
-    )
-    .await?;
+    let (outgoing, outgoing_metrics) =
+        get_logs(rpc, &from_filter, from_block + 1, to_block, max_range).await?;
+    let (incoming, incoming_metrics) =
+        get_logs(rpc, &to_filter, from_block + 1, to_block, max_range).await?;
     let mut deltas = BTreeMap::new();
     for log in outgoing {
         let event = decode_event::<IERC20::Transfer>(&log)?;
@@ -1950,7 +1988,6 @@ pub async fn earned_score_of<R: Rpc + ?Sized>(
     account: Address,
     as_of_block: u64,
     max_range: u64,
-    result_cap: usize,
 ) -> Result<(BigUint, LogMetrics), ChainError> {
     let mut numerator = BigUint::from(0u8);
     let mut metrics = LogMetrics::default();
@@ -1971,7 +2008,6 @@ pub async fn earned_score_of<R: Rpc + ?Sized>(
                 point.from_block,
                 to_block,
                 max_range,
-                result_cap,
             )
             .await?;
             metrics = merge_log_metrics(metrics, segment_metrics);
@@ -2040,6 +2076,7 @@ pub struct TokenTransfer {
     pub log_index: u64,
 }
 
+/// Every transfer to or from one of `accounts`, in chain order.
 pub async fn erc20_transfers_for_accounts<R: Rpc + ?Sized>(
     rpc: &R,
     token: Address,
@@ -2047,29 +2084,6 @@ pub async fn erc20_transfers_for_accounts<R: Rpc + ?Sized>(
     from_block: u64,
     to_block: u64,
     max_range: u64,
-    result_cap: usize,
-) -> Result<(Vec<TokenTransfer>, LogMetrics), ChainError> {
-    erc20_transfers_for_accounts_in(
-        rpc,
-        token,
-        accounts,
-        from_block,
-        to_block,
-        LogRange::Chunked(max_range),
-        result_cap,
-    )
-    .await
-}
-
-/// [`erc20_transfers_for_accounts`] with an explicit request-splitting strategy.
-pub async fn erc20_transfers_for_accounts_in<R: Rpc + ?Sized>(
-    rpc: &R,
-    token: Address,
-    accounts: &BTreeSet<Address>,
-    from_block: u64,
-    to_block: u64,
-    range: LogRange,
-    result_cap: usize,
 ) -> Result<(Vec<TokenTransfer>, LogMetrics), ChainError> {
     if to_block < from_block || accounts.is_empty() {
         return Ok((Vec::new(), LogMetrics::default()));
@@ -2079,58 +2093,40 @@ pub async fn erc20_transfers_for_accounts_in<R: Rpc + ?Sized>(
         .copied()
         .map(address_topic)
         .collect::<Vec<_>>();
+    let transfer = topic_hash(IERC20::Transfer::SIGNATURE_HASH);
+    let filters = account_topics
+        .chunks(64)
+        .flat_map(|batch| {
+            let options = Value::Array(batch.to_vec());
+            [
+                vec![transfer.clone(), options.clone()],
+                vec![transfer.clone(), Value::Null, options],
+            ]
+        })
+        .map(|topics| LogFilter {
+            address: token.to_string(),
+            topics,
+        })
+        .collect::<Vec<_>>();
+    let parts = stream::iter(filters)
+        .map(|filter| async move { get_logs(rpc, &filter, from_block, to_block, max_range).await })
+        .buffered(ACCOUNT_FILTERS_AT_ONCE)
+        .try_collect::<Vec<_>>()
+        .await?;
+    // A transfer between two tracked accounts is returned by both directions.
     let mut unique = BTreeMap::<(u64, u64), RpcLog>::new();
     let mut metrics = LogMetrics::default();
-    for batch in account_topics.chunks(64) {
-        let options = Value::Array(batch.to_vec());
-        let filters = [
-            LogFilter {
-                address: token.to_string(),
-                topics: vec![
-                    topic_hash(IERC20::Transfer::SIGNATURE_HASH),
-                    options.clone(),
-                ],
-            },
-            LogFilter {
-                address: token.to_string(),
-                topics: vec![
-                    topic_hash(IERC20::Transfer::SIGNATURE_HASH),
-                    Value::Null,
-                    options,
-                ],
-            },
-        ];
-        let [outgoing_filter, incoming_filter] = filters;
-        let (outgoing, incoming) = tokio::try_join!(
-            get_logs(
-                rpc,
-                &outgoing_filter,
-                from_block,
-                to_block,
-                range,
-                result_cap
-            ),
-            get_logs(
-                rpc,
-                &incoming_filter,
-                from_block,
-                to_block,
-                range,
-                result_cap
-            )
-        )?;
-        for (logs, query_metrics) in [outgoing, incoming] {
-            metrics = merge_log_metrics(metrics, query_metrics);
-            for log in logs {
-                let key = (log.block_number, log.log_index);
-                if let Some(previous) = unique.insert(key, log.clone())
-                    && previous != log
-                {
-                    return Err(ChainError::InvalidConfiguration(format!(
-                        "conflicting duplicate transfer log at {}:{}",
-                        key.0, key.1
-                    )));
-                }
+    for (logs, query_metrics) in parts {
+        metrics = merge_log_metrics(metrics, query_metrics);
+        for log in logs {
+            let key = (log.block_number, log.log_index);
+            if let Some(previous) = unique.insert(key, log.clone())
+                && previous != log
+            {
+                return Err(ChainError::InvalidConfiguration(format!(
+                    "conflicting duplicate transfer log at {}:{}",
+                    key.0, key.1
+                )));
             }
         }
     }
@@ -2154,7 +2150,6 @@ pub async fn erc20_transfers<R: Rpc + ?Sized>(
     from_block: u64,
     to_block: u64,
     max_range: u64,
-    result_cap: usize,
 ) -> Result<(Vec<TokenTransfer>, LogMetrics), ChainError> {
     if to_block < from_block {
         return Ok((Vec::new(), LogMetrics::default()));
@@ -2163,8 +2158,7 @@ pub async fn erc20_transfers<R: Rpc + ?Sized>(
         address: token.to_string(),
         topics: vec![topic_hash(IERC20::Transfer::SIGNATURE_HASH)],
     };
-    let (logs, metrics) =
-        get_logs_chunked(rpc, &filter, from_block, to_block, max_range, result_cap).await?;
+    let (logs, metrics) = get_logs(rpc, &filter, from_block, to_block, max_range).await?;
     let mut transfers = Vec::with_capacity(logs.len());
     for log in logs {
         let event = decode_event::<IERC20::Transfer>(&log)?;

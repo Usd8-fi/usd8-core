@@ -62,7 +62,7 @@
       "Resource": "arn:aws:ec2:eu-central-1:919437049909:instance/*",
       "Condition": {
         "StringEquals": {
-          "ec2:InstanceType": "c6i.xlarge",
+          "ec2:InstanceType": "m6i.2xlarge",
           "aws:RequestTag/Project": "USD8-TEE"
         },
         "ForAllValues:StringEquals": {"aws:TagKeys": ["Project", "JobId", "ExpiresAt"]}

@@ -194,7 +194,6 @@ async fn account_transfer_filters_overlap_within_every_batch() {
             1,
             1,
             1_000,
-            1_000,
         ),
     )
     .await

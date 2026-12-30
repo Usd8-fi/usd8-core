@@ -4484,6 +4484,7 @@ dependencies = [
  "async-trait",
  "aws-nitro-enclaves-nsm-api",
  "ciborium",
+ "futures-util",
  "hex",
  "hmac 0.12.1",
  "num-bigint 0.5.1",

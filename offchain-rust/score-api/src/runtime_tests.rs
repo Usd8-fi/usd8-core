@@ -302,6 +302,36 @@ async fn distinct_accounts_share_atomic_budget_and_next_window_recovers() {
     assert!(app.reserve_budget(1260).await.unwrap());
 }
 
+#[test]
+fn a_failed_calculation_serves_the_last_saved_score() {
+    let (_, _, checkpoint, snapshot) = fixture();
+    let stored = |snapshot| StoredCheckpoint {
+        checkpoint: checkpoint.clone(),
+        snapshot,
+        snapshot_epoch: Some(0),
+        last_refresh_at: None,
+        version: 1,
+    };
+    let served = stale_score(
+        Some(&stored(Some(snapshot.clone()))),
+        "provider down".into(),
+    )
+    .unwrap();
+    assert_eq!(served.value["cacheStatus"], "stale");
+    assert_eq!(served.value["referenceBlock"], snapshot.reference_block);
+    assert_eq!(served.cache_max_age, 0);
+
+    // Nothing usable was saved: the original failure stands.
+    let mut incompatible = snapshot;
+    incompatible.snapshot_version -= 1;
+    for missing in [None, Some(stored(None)), Some(stored(Some(incompatible)))] {
+        let error = stale_score(missing.as_ref(), "provider down".into())
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "provider down");
+    }
+}
+
 fn fixture() -> (
     RuntimeNetwork,
     Address,

@@ -166,7 +166,7 @@ class ReleaseManifestTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             VERIFY_MODULE.verify_environment(
                 "usd8-tee-job-api",
-                {**expected, "USD8_TEE_MAX_AGE_SECONDS": "1800"},
+                {**expected, "USD8_TEE_MAX_AGE_SECONDS": "9000"},
                 expected,
             )
         VERIFY_MODULE.verify_environment("usd8-tee-job-api", expected, expected)

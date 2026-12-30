@@ -1037,18 +1037,39 @@ async fn compute_with_rpc(
     }
 }
 
+/// Leaves room inside the Lambda timeout after a calculation used its whole deadline.
+const STALE_LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 async fn calculate(
     app: &App,
     network: &RuntimeNetwork,
     account: Address,
     force_refresh: bool,
 ) -> Result<CalculatedScore, Error> {
-    tokio::time::timeout(
+    let error = match tokio::time::timeout(
         std::time::Duration::from_millis(app.work_policy.calculation_timeout_ms),
         calculate_inner(app, network, account, force_refresh),
     )
     .await
-    .map_err(|_| -> Error { "score calculation deadline exceeded".into() })?
+    {
+        Ok(Ok(calculated)) => return Ok(calculated),
+        Ok(Err(error)) => error,
+        Err(_) => "score calculation deadline exceeded".into(),
+    };
+    // An older score still lets the holder claim: settlement computes the real one itself.
+    let stored = tokio::time::timeout(STALE_LOAD_TIMEOUT, app.load(network, account)).await;
+    stale_score(stored.ok().and_then(Result::ok).flatten().as_ref(), error)
+}
+
+/// The last saved score, or the original failure when there is none.
+fn stale_score(stored: Option<&StoredCheckpoint>, error: Error) -> Result<CalculatedScore, Error> {
+    match deferred_score(stored, "stale") {
+        Ok(calculated) => {
+            eprintln!("serving the last saved score: {error}");
+            Ok(calculated)
+        }
+        Err(_) => Err(error),
+    }
 }
 
 async fn calculate_inner(
@@ -1106,19 +1127,25 @@ async fn calculate_inner(
         .work_policy
         .primary_rpc_timeout_ms
         .min(app.work_policy.calculation_timeout_ms);
-    let primary = tokio::time::timeout(
-        std::time::Duration::from_millis(primary_ms),
-        compute_with_rpc(
-            &network.rpc,
-            network,
-            account,
-            epoch,
-            force_refresh,
-            stored.as_ref(),
-        ),
-    )
-    .await
-    .unwrap_or_else(|_| Err("primary RPC deadline exceeded".into()));
+    let primary = if stored.is_none() && network.fallback_rpc.is_some() {
+        // A first score reads the whole history, and the free primary serves 1,500 blocks per
+        // request. Trying it first only spends its share of the deadline.
+        Err("first score needs the full history".into())
+    } else {
+        tokio::time::timeout(
+            std::time::Duration::from_millis(primary_ms),
+            compute_with_rpc(
+                &network.rpc,
+                network,
+                account,
+                epoch,
+                force_refresh,
+                stored.as_ref(),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| Err("primary RPC deadline exceeded".into()))
+    };
     let (outcome, source) = match (primary, network.fallback_rpc.as_ref()) {
         (Ok(outcome), _) => (outcome, "primary"),
         (Err(primary_error), Some(fallback)) => {

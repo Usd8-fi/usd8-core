@@ -3,11 +3,11 @@ use crate::chain::{
     assert_contract_code_at, chain_id, decimals_at, defi_insurance_at, derive_bootstrap_config_at,
     earned_score_of, finalized_settlement_anchors, incident_at, incident_claim_deadline_at,
     incident_config_at, incident_tee_pcr_hash_at, median_price_usd_1e18, min_balances_over,
-    min_erc1155_balance_over, pool_policy_at, pool_states_at, read_input_events,
+    min_erc1155_balances_over, pool_policy_at, pool_states_at, read_input_events,
     settlement_price_window_at, spent_scores_at, twap_ratio_before,
 };
 use crate::checkpoint::{BulkScoreSource, CheckpointError, CheckpointScoreSource};
-use crate::config::{BootstrapConfig, ConfigError, LOG_RESULT_CAP, MAX_LOG_RANGE};
+use crate::config::{BootstrapConfig, ConfigError, MAX_LOG_RANGE, RESCAN_LOG_RANGE};
 use crate::rpc::{LogMetrics, Rpc, RpcMetrics};
 use crate::typed_data::{SettlementDigestInput, TypedDataError, settlement_digest};
 use crate::{
@@ -17,7 +17,7 @@ use crate::{
 use num_bigint::BigUint;
 use num_traits::Zero;
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use thiserror::Error;
@@ -248,7 +248,6 @@ impl SettlementRun {
                 }).collect::<Vec<_>>(),
                 "maxOracleStaleness": config.max_oracle_staleness.to_string(),
                 "maxLogRange": crate::config::MAX_LOG_RANGE.to_string(),
-                "logResultCap": crate::config::LOG_RESULT_CAP.to_string(),
                 "anchorBlock": self.anchors.open.number.to_string(),
             },
             "teePcrHash": self.tee_pcr_hash,
@@ -484,16 +483,6 @@ pub async fn build_settlement<R: Rpc + ?Sized>(
     )
     .await?;
 
-    let (events, event_metrics) = read_input_events(
-        rpc.as_ref(),
-        config.defi_insurance,
-        &incident_id,
-        provisional.open_block,
-        anchors.window_end.number,
-        MAX_LOG_RANGE,
-        LOG_RESULT_CAP,
-    )
-    .await?;
     let window_incident = incident_at(
         rpc.as_ref(),
         config.defi_insurance,
@@ -508,7 +497,31 @@ pub async fn build_settlement<R: Rpc + ?Sized>(
             window_incident.phase_deadline
         )));
     }
-    let replay = replay_claim_set(&events)?;
+    // The on-chain commitment proves the claim list is complete. If it does not match, read
+    // the list once more in small ranges, in case the provider dropped logs.
+    let mut log_range = MAX_LOG_RANGE;
+    let (events, event_metrics, replay) = loop {
+        let (events, metrics) = read_input_events(
+            rpc.as_ref(),
+            config.defi_insurance,
+            &incident_id,
+            provisional.open_block,
+            anchors.window_end.number,
+            log_range,
+        )
+        .await?;
+        let replay = replay_claim_set(&events);
+        let complete = replay.as_ref().is_ok_and(|replay| {
+            BigUint::from(replay.unresolved_claims) == window_incident.unresolved_claims
+                && replay
+                    .hash
+                    .eq_ignore_ascii_case(&window_incident.claim_set_hash)
+        });
+        if complete || log_range == RESCAN_LOG_RANGE {
+            break (events, metrics, replay?);
+        }
+        log_range = RESCAN_LOG_RANGE;
+    };
     if BigUint::from(replay.unresolved_claims) != window_incident.unresolved_claims {
         return Err(EngineError::Invariant(format!(
             "unresolved claim count mismatch: replayed {}, on-chain {}",
@@ -697,7 +710,6 @@ pub async fn build_settlement<R: Rpc + ?Sized>(
                 claimant_users,
                 config.chain_id,
                 MAX_LOG_RANGE,
-                LOG_RESULT_CAP,
             )
             .await?;
             (None, None, Some(source))
@@ -714,7 +726,6 @@ pub async fn build_settlement<R: Rpc + ?Sized>(
                 config.chain_id,
                 &integrity_key,
                 MAX_LOG_RANGE,
-                LOG_RESULT_CAP,
             )
             .await?;
             (Some(source), Some(integrity_key), None)
@@ -769,7 +780,6 @@ pub async fn build_settlement<R: Rpc + ?Sized>(
         hold_from,
         provisional.reference_block,
         MAX_LOG_RANGE,
-        LOG_RESULT_CAP,
     )
     .await?;
     log_metrics = merge_metrics(log_metrics, eligibility_metrics);
@@ -781,6 +791,27 @@ pub async fn build_settlement<R: Rpc + ?Sized>(
         provisional.open_block,
     )
     .await?;
+    let booster_accounts = live_events
+        .iter()
+        .filter(|event| !event.booster_amount.is_zero())
+        .map(|event| event.user)
+        .collect::<BTreeSet<_>>();
+    let booster_minimums = if let Some(booster) = &booster {
+        let (minimums, metrics) = min_erc1155_balances_over(
+            rpc.as_ref(),
+            Address::from_bytes(booster.collection.into_array()),
+            &booster_accounts,
+            &BigUint::from(booster.tokenId),
+            hold_from,
+            provisional.reference_block,
+            MAX_LOG_RANGE,
+        )
+        .await?;
+        log_metrics = merge_metrics(log_metrics, metrics);
+        minimums
+    } else {
+        BTreeMap::new()
+    };
     let mut claims = Vec::with_capacity(live_events.len());
     for event in live_events {
         let min_held = minimums.get(&event.user).cloned().ok_or_else(|| {
@@ -789,27 +820,11 @@ pub async fn build_settlement<R: Rpc + ?Sized>(
                 event.user
             ))
         })?;
-        let booster_held = if let Some(booster) = &booster {
-            if event.booster_amount.is_zero() {
-                BigUint::zero()
-            } else {
-                let (minimum, metrics) = min_erc1155_balance_over(
-                    rpc.as_ref(),
-                    Address::from_bytes(booster.collection.into_array()),
-                    event.user,
-                    &BigUint::from(booster.tokenId),
-                    hold_from,
-                    provisional.reference_block,
-                    MAX_LOG_RANGE,
-                    LOG_RESULT_CAP,
-                )
-                .await?;
-                log_metrics = merge_metrics(log_metrics, metrics);
-                minimum
-            }
-        } else {
-            BigUint::zero()
-        };
+        // Absent only when the claim escrowed no booster, or none is configured.
+        let booster_held = booster_minimums
+            .get(&event.user)
+            .cloned()
+            .unwrap_or_default();
         let gross_earned_score = if let Some(source) = &bulk_source {
             source.gross_score_of(event.user).await?
         } else if let Some(source) = &checkpoint_source {
@@ -821,7 +836,6 @@ pub async fn build_settlement<R: Rpc + ?Sized>(
                 event.user,
                 score_cutoff_block,
                 MAX_LOG_RANGE,
-                LOG_RESULT_CAP,
             )
             .await?;
             log_metrics = merge_metrics(log_metrics, score_metrics);

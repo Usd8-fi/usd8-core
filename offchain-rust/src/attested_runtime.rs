@@ -130,9 +130,10 @@ fn rpc(
     proxy_url: Option<&str>,
 ) -> Result<HttpRpc, RpcError> {
     match proxy_url {
-        Some(proxy) => HttpRpc::new_with_https_proxy(rpc_url, drpc_key, 30_000, proxy),
-        None => HttpRpc::new(rpc_url, drpc_key, 30_000),
+        Some(proxy) => HttpRpc::new_with_https_proxy(rpc_url, drpc_key, 60_000, proxy),
+        None => HttpRpc::new(rpc_url, drpc_key, 60_000),
     }
+    .map(HttpRpc::with_settlement_limits)
 }
 
 /// Resolves the compiled-in endpoint for `chain_id` and the credential it may

@@ -3,7 +3,7 @@ use crate::chain::{
     ChainError, block_by_number, chain_id, defi_insurance_at, earned_score_of, finalized_block,
     score_config_and_spent_at,
 };
-use crate::config::{LOG_RESULT_CAP, MAX_LOG_RANGE};
+use crate::config::MAX_LOG_RANGE;
 use crate::rpc::{LogMetrics, Rpc};
 use num_bigint::BigUint;
 use num_traits::Zero;
@@ -81,15 +81,8 @@ pub async fn insurance_score_at<R: Rpc + ?Sized>(
         score_config_and_spent_at(rpc, registry, defi_insurance, account, finalized.number).await?;
     let cutoff = score_cutoff_block(finalized.number, config.params.holding_margin_blocks);
     let cutoff_anchor = block_by_number(rpc, cutoff).await?;
-    let (gross, LogMetrics { requests, .. }) = earned_score_of(
-        rpc,
-        &config.scored_tokens,
-        account,
-        cutoff,
-        MAX_LOG_RANGE,
-        LOG_RESULT_CAP,
-    )
-    .await?;
+    let (gross, LogMetrics { requests, .. }) =
+        earned_score_of(rpc, &config.scored_tokens, account, cutoff, MAX_LOG_RANGE).await?;
     let available = available_score(&gross, &spent);
     let final_cutoff = block_by_number(rpc, cutoff).await?;
     if final_cutoff.hash != cutoff_anchor.hash {

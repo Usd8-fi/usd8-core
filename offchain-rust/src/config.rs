@@ -14,10 +14,13 @@ use thiserror::Error;
 /// Registry's incident-open TWAP window ending at the claim deadline, not one
 /// reading at the claim-deadline block. Unavailable readings are skipped if two
 /// thirds of the window is usable; excluded pools are no longer priced.
-pub const CONFIG_VERSION: &str = "5.2.0";
-pub const MAX_LOG_RANGE: u64 = 1_000;
-pub const LOG_RESULT_CAP: usize = 1_000;
-pub const MAX_LOG_RESULT_CAP: u64 = LOG_RESULT_CAP as u64;
+/// 5.3.0: same rules and same roots. The commitment changes because history is read in
+/// wider ranges and `logResultCap` no longer exists.
+pub const CONFIG_VERSION: &str = "5.3.0";
+/// Widest `eth_getLogs` request. Refused ranges are halved, so this only sets the first try.
+pub const MAX_LOG_RANGE: u64 = 100_000;
+/// Range used to repeat a read whose result did not match chain state.
+pub const RESCAN_LOG_RANGE: u64 = 1_000;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -61,7 +64,6 @@ struct Commitment<'a> {
     asset_usd_feed: Vec<(String, String)>,
     max_oracle_staleness: String,
     max_log_range: String,
-    log_result_cap: String,
 }
 
 impl BootstrapConfig {
@@ -122,7 +124,6 @@ impl BootstrapConfig {
                 .collect(),
             max_oracle_staleness: self.max_oracle_staleness.to_string(),
             max_log_range: MAX_LOG_RANGE.to_string(),
-            log_result_cap: LOG_RESULT_CAP.to_string(),
         }
     }
 

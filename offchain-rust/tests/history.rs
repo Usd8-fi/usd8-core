@@ -9,9 +9,11 @@ use std::sync::{Arc, Mutex};
 use usd8_settlement::Address;
 use usd8_settlement::abi::{IDefiInsurance, IERC20, IERC1155};
 use usd8_settlement::chain::{
-    min_balance_over, min_balances_over, min_erc1155_balance_over, read_input_events,
+    ChainError, min_balance_over, min_balances_over, min_erc1155_balances_over, read_input_events,
 };
 use usd8_settlement::rpc::{Rpc, RpcError, RpcMetrics};
+
+mod support;
 
 const DEFI: &str = "0x0000000000000000000000000000000000002000";
 const TOKEN: &str = "0x0000000000000000000000000000000000003000";
@@ -161,7 +163,7 @@ impl Rpc for BatchHistoryRpc {
                 *self.log_calls.lock().unwrap() += 1;
                 Ok(Value::Array(Vec::new()))
             }
-            "eth_call" => {
+            "eth_call" => support::dispatch(&params, |params| {
                 let data = params[0]["data"].as_str().unwrap();
                 let call = IERC20::balanceOfCall::abi_decode(
                     &hex::decode(data.trim_start_matches("0x")).unwrap(),
@@ -176,7 +178,7 @@ impl Rpc for BatchHistoryRpc {
                     "0x{}",
                     hex::encode(IERC20::balanceOfCall::abi_encode_returns(&value))
                 )))
-            }
+            }),
             _ => panic!("unexpected method {method}"),
         }
     }
@@ -234,17 +236,10 @@ async fn incident_events_include_only_member_cancellations_in_chain_order() {
             3,
         ),
     ];
-    let (events, metrics) = read_input_events(
-        &rpc(logs, &[]),
-        ka(DEFI),
-        &BigUint::from(9u8),
-        10,
-        14,
-        1000,
-        1000,
-    )
-    .await
-    .unwrap();
+    let (events, metrics) =
+        read_input_events(&rpc(logs, &[]), ka(DEFI), &BigUint::from(9u8), 10, 14, 1000)
+            .await
+            .unwrap();
     assert_eq!(events.len(), 3);
     assert_eq!(events[0].claim_id, BigUint::from(1u8));
     assert_eq!(events[1].claim_id, BigUint::from(2u8));
@@ -294,7 +289,6 @@ async fn erc20_minimum_nets_self_transfer_and_reconciles_endpoint() {
         10,
         13,
         1000,
-        1000,
     )
     .await
     .unwrap();
@@ -320,7 +314,6 @@ async fn erc20_endpoint_mismatch_fails_closed() {
         ka(USER),
         10,
         11,
-        1000,
         1000,
     )
     .await
@@ -350,7 +343,7 @@ async fn eligibility_log_requests_scale_by_topic_batches_not_claim_count() {
         log_calls: Arc::new(Mutex::new(0)),
     };
 
-    let (minimums, metrics) = min_balances_over(&rpc, ka(TOKEN), &accounts, 10, 20, 1_000, 1_000)
+    let (minimums, metrics) = min_balances_over(&rpc, ka(TOKEN), &accounts, 10, 20, 1_000)
         .await
         .unwrap();
 
@@ -404,18 +397,198 @@ async fn erc1155_minimum_handles_batch_and_self_transfer() {
             2,
         ),
     ];
-    let (minimum, metrics) = min_erc1155_balance_over(
+    let (minimums, metrics) = min_erc1155_balances_over(
         &rpc(logs, &[((BOOSTER, 10), 3), ((BOOSTER, 13), 2)]),
         ka(BOOSTER),
-        ka(USER),
+        &BTreeSet::from([ka(USER)]),
         &BigUint::from(1u8),
         10,
         13,
         1000,
-        1000,
     )
     .await
     .unwrap();
-    assert_eq!(minimum, BigUint::from(1u8));
-    assert_eq!(metrics.requests, 4);
+    assert_eq!(minimums[&ka(USER)], BigUint::from(1u8));
+    assert_eq!(metrics.requests, 1);
+}
+
+/// Booster ledger for many holders. `drop_wide` loses one log from every wide response, as a
+/// faulty provider would; `drop_always` loses it at every range.
+#[derive(Clone)]
+struct BoosterRpc {
+    start: Arc<HashMap<Address, u64>>,
+    transfers: Arc<Vec<(u64, Address, Address, u64)>>,
+    drop_wide: bool,
+    drop_always: bool,
+    log_calls: Arc<Mutex<Vec<(u64, u64)>>>,
+    eth_calls: Arc<Mutex<usize>>,
+}
+
+impl BoosterRpc {
+    fn balance(&self, account: Address, block: u64) -> u64 {
+        self.transfers.iter().filter(|(at, ..)| *at <= block).fold(
+            self.start.get(&account).copied().unwrap_or(0),
+            |balance, (_, from, to, value)| {
+                balance + if *to == account { *value } else { 0 }
+                    - if *from == account { *value } else { 0 }
+            },
+        )
+    }
+}
+
+#[async_trait]
+impl Rpc for BoosterRpc {
+    async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let number = |value: &Value| {
+            u64::from_str_radix(value.as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
+        };
+        match method {
+            "eth_getLogs" => {
+                let (from, to) = (
+                    number(&params[0]["fromBlock"]),
+                    number(&params[0]["toBlock"]),
+                );
+                self.log_calls.lock().unwrap().push((from, to));
+                assert_eq!(params[0]["topics"].as_array().unwrap().len(), 1);
+                let mut logs = self
+                    .transfers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (block, ..))| (from..=to).contains(block))
+                    .map(|(index, (block, sender, receiver, value))| {
+                        event_log(
+                            BOOSTER,
+                            &IERC1155::TransferSingle {
+                                operator: aa(OTHER),
+                                from: aa(&sender.to_string()),
+                                to: aa(&receiver.to_string()),
+                                id: U256::from(1),
+                                value: U256::from(*value),
+                            },
+                            *block,
+                            index as u64,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if self.drop_always || (self.drop_wide && to - from + 1 > 1_000) {
+                    logs.pop();
+                }
+                Ok(Value::Array(logs))
+            }
+            "eth_call" => {
+                *self.eth_calls.lock().unwrap() += 1;
+                support::dispatch(&params, |params| {
+                    let data = params[0]["data"].as_str().unwrap();
+                    let call =
+                        IERC1155::balanceOfCall::abi_decode(&hex::decode(&data[2..]).unwrap())
+                            .unwrap();
+                    let account = ka(&format!("{:#x}", call.account));
+                    let balance = self.balance(account, number(&params[1]));
+                    Ok(json!(format!("0x{balance:064x}")))
+                })
+            }
+            _ => panic!("unexpected method {method}"),
+        }
+    }
+
+    fn metrics(&self) -> RpcMetrics {
+        RpcMetrics::default()
+    }
+}
+
+fn holder(index: u64) -> Address {
+    Address::from_str(&format!("0x{:040x}", 0x1000 + index)).unwrap()
+}
+
+/// Every holder already owns one booster before the window (so skipping zero balances would
+/// not help) and most move theirs out and back.
+fn booster_rpc(holders: u64) -> (BoosterRpc, BTreeSet<Address>) {
+    let accounts = (0..holders).map(holder).collect::<BTreeSet<_>>();
+    let transfers = (0..holders)
+        .filter(|index| index % 3 != 0)
+        .flat_map(|index| {
+            [
+                (20 + index, holder(index), ka(OTHER), 1),
+                (30_000 + index, ka(OTHER), holder(index), 1),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let mut transfers = transfers;
+    transfers.sort_by_key(|(block, ..)| *block);
+    let rpc = BoosterRpc {
+        start: Arc::new(accounts.iter().map(|account| (*account, 1)).collect()),
+        transfers: Arc::new(transfers),
+        drop_wide: false,
+        drop_always: false,
+        log_calls: Arc::new(Mutex::new(Vec::new())),
+        eth_calls: Arc::new(Mutex::new(0)),
+    };
+    (rpc, accounts)
+}
+
+#[tokio::test]
+async fn booster_check_cost_does_not_grow_with_the_number_of_claims() {
+    for holders in [1u64, 60, 500] {
+        let (rpc, accounts) = booster_rpc(holders);
+        let (minimums, metrics) = min_erc1155_balances_over(
+            &rpc,
+            ka(BOOSTER),
+            &accounts,
+            &BigUint::from(1u8),
+            10,
+            50_410,
+            100_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(minimums.len() as u64, holders);
+        for index in 0..holders {
+            assert_eq!(
+                minimums[&holder(index)],
+                BigUint::from(u8::from(index % 3 == 0)),
+                "holder {index}"
+            );
+        }
+        assert_eq!(metrics.requests, 1, "{holders} holders");
+        assert_eq!(rpc.log_calls.lock().unwrap().as_slice(), [(11, 50_410)]);
+        // Start and end balances, 64 per batch. This was 206 requests per claim.
+        assert_eq!(
+            *rpc.eth_calls.lock().unwrap() as u64,
+            2 * holders.div_ceil(64)
+        );
+    }
+}
+
+#[tokio::test]
+async fn silently_dropped_logs_are_rescanned_once_then_fail_closed() {
+    let (mut rpc, accounts) = booster_rpc(60);
+    rpc.drop_wide = true;
+    let read = |rpc: BoosterRpc| {
+        let accounts = accounts.clone();
+        async move {
+            min_erc1155_balances_over(
+                &rpc,
+                ka(BOOSTER),
+                &accounts,
+                &BigUint::from(1u8),
+                10,
+                50_410,
+                100_000,
+            )
+            .await
+        }
+    };
+    let (minimums, metrics) = read(rpc.clone()).await.unwrap();
+    assert_eq!(minimums[&holder(3)], BigUint::from(1u8));
+    assert_eq!(minimums[&holder(4)], BigUint::from(0u8));
+    assert_eq!(metrics.requests, 51);
+    assert_eq!(rpc.log_calls.lock().unwrap().len(), 1 + 51);
+
+    rpc.drop_always = true;
+    rpc.log_calls.lock().unwrap().clear();
+    assert!(matches!(
+        read(rpc.clone()).await.unwrap_err(),
+        ChainError::BalanceReplayMismatch { .. } | ChainError::ReplayUnderflow { .. }
+    ));
+    assert_eq!(rpc.log_calls.lock().unwrap().len(), 1 + 51);
 }

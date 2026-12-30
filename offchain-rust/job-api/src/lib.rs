@@ -323,16 +323,37 @@ pub enum CanonicalRequest {
     Open(CanonicalOpenRequest),
 }
 
+/// How long a worker may live when `USD8_TEE_MAX_AGE_SECONDS` is unset.
+pub const DEFAULT_JOB_TTL_SECONDS: u64 = 9_000;
+
+/// `USD8_TEE_MAX_AGE_SECONDS` for the job API and the janitor. A shorter life than a full
+/// settlement run would terminate the worker while it is still computing.
+pub fn job_ttl_seconds(configured: Option<&str>) -> Result<u64, String> {
+    // Parent timeout plus the machine's own service timeout margin.
+    const SHORTEST: u64 = 8_400;
+    let seconds = configured
+        .map(str::parse::<u64>)
+        .transpose()
+        .map_err(|_| "USD8_TEE_MAX_AGE_SECONDS is not an integer".to_owned())?
+        .unwrap_or(DEFAULT_JOB_TTL_SECONDS);
+    if !(SHORTEST..=86_400).contains(&seconds) {
+        return Err(format!(
+            "USD8_TEE_MAX_AGE_SECONDS must be between {SHORTEST} and 86400"
+        ));
+    }
+    Ok(seconds)
+}
+
 pub const fn enclave_timeout_seconds(request: &CanonicalRequest) -> u64 {
     match request {
-        CanonicalRequest::Settlement(_) => 1_100,
+        CanonicalRequest::Settlement(_) => 7_200,
         CanonicalRequest::Open(_) => 300,
     }
 }
 
 pub const fn parent_timeout_seconds(request: &CanonicalRequest) -> u64 {
     match request {
-        CanonicalRequest::Settlement(_) => 1_200,
+        CanonicalRequest::Settlement(_) => 7_500,
         CanonicalRequest::Open(_) => 360,
     }
 }

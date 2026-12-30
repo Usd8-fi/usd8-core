@@ -1,5 +1,5 @@
-use crate::config::MAX_LOG_RESULT_CAP;
 use async_trait::async_trait;
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 use reqwest::Url;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use thiserror::Error;
+use tokio::sync::Semaphore;
 
 const TRUSTED_DRPC_HOSTS: [&str; 2] = ["lb.drpc.org", "lb.drpc.live"];
 const DRPC_HEADER: HeaderName = HeaderName::from_static("drpc-key");
@@ -16,14 +17,31 @@ const MAX_RPC_TIMEOUT_MS: u64 = 120_000;
 const MAX_RPC_RETRIES: u32 = 8;
 const MAX_RPC_RETRY_DELAY_MS: u64 = 10_000;
 const DEFAULT_RPC_RESPONSE_BYTE_CAP: usize = 16 * 1024 * 1024;
-// Hard ceiling for callers that use a wider initial query before the same
-// result-cap bisection and per-chunk safety budgets apply.
-const MAX_INITIAL_LOG_RANGE: u64 = 5_000;
-const MAX_LOG_REQUESTS_PER_CHUNK: u64 = 4_096;
-const MAX_LOG_BISECTIONS_PER_CHUNK: u64 = 2_048;
-const MAX_LOG_TRANSPORT_ATTEMPTS_PER_CHUNK: u64 =
-    MAX_LOG_REQUESTS_PER_CHUNK * (MAX_RPC_RETRIES as u64 + 1);
-const MAX_LOG_CHUNK_DURATION: Duration = Duration::from_secs(300);
+/// Largest normal response while computing a settlement (24 GiB enclave, up to
+/// [`MAX_CONCURRENT_REQUESTS`] responses at once, about 5x the body size once parsed).
+const SETTLEMENT_RPC_RESPONSE_BYTE_CAP: usize = 128 * 1024 * 1024;
+/// A block's receipts are bounded by its gas limit: the densest JSON per gas is an empty LOG0
+/// (about 366 bytes for at least 375 gas, so about 1 byte per gas). Twice that is allowed.
+const RECEIPT_BYTES_PER_GAS: u64 = 2;
+/// Ceiling for the gas-derived limit, since the gas limit itself comes from the provider.
+const MAX_BLOCK_RECEIPTS_BYTE_CAP: usize = 1024 * 1024 * 1024;
+const MAX_CONCURRENT_REQUESTS: usize = 16;
+/// Give up on an attempt that delivers nothing for this long, doubling on every retry. About
+/// one in fifteen wide log queries hangs on a slow dRPC node while a repeat takes 0.2 s. A
+/// large response that is still arriving may use the caller's full timeout.
+const FIRST_STALL_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// A provider may need a while to assemble a full block before the first byte.
+const BLOCK_RECEIPTS_TIMEOUT: Duration = Duration::from_secs(90);
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+/// Blocks per window that may need a full download. A provider that refuses everything stops
+/// here instead of being asked for every block of the window.
+const MAX_RECEIPT_BLOCKS_PER_WINDOW: u64 = 512;
+/// Enough to isolate that many scattered blocks (17 halvings, two halves each).
+const MAX_LOG_REQUESTS_PER_WINDOW: u64 = 20_000;
+/// Halvings allowed when the provider does not answer. Each level already used every
+/// transport retry, so going further would only hide an outage.
+const MAX_OUTAGE_HALVINGS: u32 = 3;
 const MAX_TOPIC_OPTIONS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -74,15 +92,7 @@ pub enum RpcError {
     JsonRpc { code: i64, message: String },
     #[error("invalid RPC log: {0}")]
     InvalidLog(String),
-    #[error(
-        "getLogs returned {count} >= result cap ({cap}) for single block {block}; cannot prove completeness"
-    )]
-    LogCompleteness {
-        count: usize,
-        cap: usize,
-        block: u64,
-    },
-    #[error("max log range or result cap is outside supported bounds")]
+    #[error("max log range must be positive")]
     InvalidLogPolicy,
     #[error("eth_getLogs {0} budget exceeded")]
     LogBudgetExceeded(&'static str),
@@ -130,11 +140,15 @@ impl AtomicMetrics {
 pub struct HttpRpc {
     endpoint: Url,
     client: reqwest::Client,
+    block_receipts_client: reqwest::Client,
+    permits: Semaphore,
+    block_receipts_permit: Semaphore,
     next_id: AtomicU64,
     metrics: Arc<AtomicMetrics>,
     retry_count: u32,
     retry_delay_ms: u64,
     response_byte_cap: usize,
+    block_receipts_byte_cap: usize,
 }
 
 impl HttpRpc {
@@ -197,6 +211,14 @@ impl HttpRpc {
         )
     }
 
+    /// Raises the limits for computing a settlement, in the enclave or as a local replication.
+    /// Every other caller keeps the default limit for all responses, block receipts included.
+    pub fn with_settlement_limits(mut self) -> Self {
+        self.response_byte_cap = SETTLEMENT_RPC_RESPONSE_BYTE_CAP;
+        self.block_receipts_byte_cap = MAX_BLOCK_RECEIPTS_BYTE_CAP;
+        self
+    }
+
     fn new_inner(
         endpoint: &str,
         drpc_key: Option<&str>,
@@ -226,31 +248,38 @@ impl HttpRpc {
             value.set_sensitive(true);
             headers.insert(DRPC_HEADER, value);
         }
-        let mut client_builder = reqwest::Client::builder()
-            .default_headers(headers)
-            .redirect(Policy::none())
-            .timeout(Duration::from_millis(timeout_ms));
-        if let Some(proxy_url) = proxy_url {
-            let proxy = reqwest::Proxy::https(proxy_url).map_err(|error| RpcError::Transport {
-                method: "proxy initialization".to_owned(),
-                message: error.to_string(),
-            })?;
-            client_builder = client_builder.proxy(proxy);
-        }
-        let client = client_builder
-            .build()
-            .map_err(|error| RpcError::Transport {
+        let build = |timeout: Duration| -> Result<reqwest::Client, RpcError> {
+            let mut builder = reqwest::Client::builder()
+                .default_headers(headers.clone())
+                .redirect(Policy::none())
+                .timeout(timeout);
+            if let Some(proxy_url) = proxy_url {
+                let proxy =
+                    reqwest::Proxy::https(proxy_url).map_err(|error| RpcError::Transport {
+                        method: "proxy initialization".to_owned(),
+                        message: error.to_string(),
+                    })?;
+                builder = builder.proxy(proxy);
+            }
+            builder.build().map_err(|error| RpcError::Transport {
                 method: "client initialization".to_owned(),
                 message: error.to_string(),
-            })?;
+            })
+        };
         Ok(Self {
             endpoint,
-            client,
+            client: build(Duration::from_millis(timeout_ms))?,
+            block_receipts_client: build(
+                Duration::from_millis(timeout_ms).max(BLOCK_RECEIPTS_TIMEOUT),
+            )?,
+            permits: Semaphore::new(MAX_CONCURRENT_REQUESTS),
+            block_receipts_permit: Semaphore::new(1),
             next_id: AtomicU64::new(1),
             metrics: Arc::new(AtomicMetrics::default()),
             retry_count,
             retry_delay_ms,
             response_byte_cap,
+            block_receipts_byte_cap: response_byte_cap,
         })
     }
 
@@ -275,18 +304,18 @@ impl HttpRpc {
 
     async fn send_attempt(
         &self,
+        client: &reqwest::Client,
         method: &str,
         body: &Value,
+        stall: Duration,
     ) -> Result<reqwest::Response, RpcError> {
         self.metrics
             .transport_attempts
             .fetch_add(1, Ordering::Relaxed);
-        match self
-            .client
-            .post(self.endpoint.clone())
-            .json(body)
-            .send()
+        let request = client.post(self.endpoint.clone()).json(body).send();
+        match tokio::time::timeout(stall, request)
             .await
+            .map_err(|_| Self::stalled(method))?
         {
             Ok(response) => {
                 self.metrics
@@ -298,72 +327,181 @@ impl HttpRpc {
         }
     }
 
-    async fn complete_attempt(&self, method: &str, body: &Value) -> Result<Value, RpcError> {
-        let mut response = self.send_attempt(method, body).await?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(RpcError::HttpStatus {
-                method: method.to_owned(),
-                status: status.as_u16(),
-            });
+    fn stalled(method: &str) -> RpcError {
+        RpcError::Transport {
+            method: method.to_owned(),
+            message: "timed out waiting for data".to_owned(),
         }
-        if response
-            .content_length()
-            .is_some_and(|length| length > self.response_byte_cap as u64)
-        {
-            return Err(RpcError::ResponseTooLarge {
-                method: method.to_owned(),
-                limit: self.response_byte_cap,
-            });
-        }
+    }
 
+    async fn read_body(
+        method: &str,
+        mut response: reqwest::Response,
+        byte_cap: usize,
+        stall: Duration,
+    ) -> Result<Vec<u8>, RpcError> {
+        let too_large = || RpcError::ResponseTooLarge {
+            method: method.to_owned(),
+            limit: byte_cap,
+        };
+        let declared = response.content_length();
+        if declared.is_some_and(|length| length > byte_cap as u64) {
+            return Err(too_large());
+        }
+        // The declared length is only a hint: never reserve more than the default limit for it.
         let mut bytes = Vec::with_capacity(
-            response
-                .content_length()
+            declared
                 .unwrap_or(0)
-                .min(self.response_byte_cap as u64) as usize,
+                .min(byte_cap.min(DEFAULT_RPC_RESPONSE_BYTE_CAP) as u64) as usize,
         );
-        while let Some(chunk) = response
-            .chunk()
+        while let Some(chunk) = tokio::time::timeout(stall, response.chunk())
             .await
+            .map_err(|_| Self::stalled(method))?
             .map_err(|error| Self::transport_error(method, &error))?
         {
             bytes
                 .len()
                 .checked_add(chunk.len())
-                .filter(|length| *length <= self.response_byte_cap)
-                .ok_or_else(|| RpcError::ResponseTooLarge {
-                    method: method.to_owned(),
-                    limit: self.response_byte_cap,
-                })?;
+                .filter(|length| *length <= byte_cap)
+                .ok_or_else(too_large)?;
             bytes.extend_from_slice(&chunk);
         }
+        Ok(bytes)
+    }
+
+    async fn complete_attempt(
+        &self,
+        client: &reqwest::Client,
+        method: &str,
+        body: &Value,
+        byte_cap: usize,
+        stall: Duration,
+    ) -> Result<Value, RpcError> {
+        let response = self.send_attempt(client, method, body, stall).await?;
+        let status = response.status();
+        if !status.is_success() {
+            let status = status.as_u16();
+            // Providers also refuse a request with HTTP 400 and the JSON-RPC error in the
+            // body. Keep that error: it decides whether a smaller range can succeed.
+            if REFUSAL_STATUSES.contains(&status)
+                && let Ok(bytes) =
+                    Self::read_body(method, response, MAX_ERROR_BODY_BYTES, stall).await
+                && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
+                && value.get("error").is_some_and(Value::is_object)
+                && value.get("id") == body.get("id")
+            {
+                return Ok(value);
+            }
+            return Err(RpcError::HttpStatus {
+                method: method.to_owned(),
+                status,
+            });
+        }
+        let bytes = Self::read_body(method, response, byte_cap, stall).await?;
         serde_json::from_slice(&bytes).map_err(|_| RpcError::InvalidResponse {
             method: method.to_owned(),
             message: "body is not valid JSON".to_owned(),
         })
     }
 
-    async fn complete_request(&self, method: &str, body: &Value) -> Result<Value, RpcError> {
+    async fn complete_request(
+        &self,
+        client: &reqwest::Client,
+        method: &str,
+        body: &Value,
+        byte_cap: usize,
+        first_stall: Duration,
+    ) -> Result<Value, RpcError> {
         let mut attempt = 0u32;
         loop {
-            let result = self.complete_attempt(method, body).await;
-            match result {
-                Ok(value) => return Ok(value),
-                Err(error) if attempt < self.retry_count && Self::retryable(&error) => {
-                    self.metrics
-                        .transport_retries
-                        .fetch_add(1, Ordering::Relaxed);
-                    let multiplier = 1u64 << attempt.min(10);
-                    tokio::time::sleep(Duration::from_millis(
-                        self.retry_delay_ms.saturating_mul(multiplier),
-                    ))
-                    .await;
-                    attempt += 1;
-                }
-                Err(error) => return Err(error),
+            let stall = first_stall
+                .saturating_mul(1 << attempt.min(8))
+                .min(MAX_STALL_TIMEOUT.max(first_stall));
+            let result = self
+                .complete_attempt(client, method, body, byte_cap, stall)
+                .await;
+            let retry = match &result {
+                // An overloaded provider may answer HTTP 200 with a JSON-RPC error.
+                Ok(value) => value
+                    .get("error")
+                    .and_then(|error| error.get("message"))
+                    .and_then(Value::as_str)
+                    .is_some_and(unavailable_message),
+                Err(error) => Self::retryable(error),
+            };
+            if !retry || attempt >= self.retry_count {
+                return result;
             }
+            self.metrics
+                .transport_retries
+                .fetch_add(1, Ordering::Relaxed);
+            let multiplier = 1u64 << attempt.min(10);
+            tokio::time::sleep(Duration::from_millis(
+                self.retry_delay_ms.saturating_mul(multiplier),
+            ))
+            .await;
+            attempt += 1;
         }
+    }
+
+    async fn call(
+        &self,
+        client: &reqwest::Client,
+        method: &str,
+        params: Value,
+        byte_cap: usize,
+        first_stall: Duration,
+    ) -> Result<Value, RpcError> {
+        self.metrics
+            .logical_requests
+            .fetch_add(1, Ordering::Relaxed);
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let body = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        let mut value = self
+            .complete_request(client, method, &body, byte_cap, first_stall)
+            .await?;
+        if value.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return Err(RpcError::InvalidResponse {
+                method: method.to_owned(),
+                message: "jsonrpc is not 2.0".to_owned(),
+            });
+        }
+        if value.get("id").and_then(Value::as_u64) != Some(id) {
+            return Err(RpcError::InvalidResponse {
+                method: method.to_owned(),
+                message: "response id does not match request".to_owned(),
+            });
+        }
+        if let Some(error) = value.get("error") {
+            let code = error.get("code").and_then(Value::as_i64).ok_or_else(|| {
+                RpcError::InvalidResponse {
+                    method: method.to_owned(),
+                    message: "error object lacks integer code".to_owned(),
+                }
+            })?;
+            let mut message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unspecified provider error")
+                .to_owned();
+            // Some providers answer "invalid params" and explain the range limit only in
+            // `data`. Its text is not copied: it may echo request data.
+            if error
+                .get("data")
+                .and_then(Value::as_str)
+                .is_some_and(|data| data.to_ascii_lowercase().contains("block range"))
+            {
+                message.push_str(" (block range refused)");
+            }
+            return Err(RpcError::JsonRpc { code, message });
+        }
+        value
+            .as_object_mut()
+            .and_then(|object| object.remove("result"))
+            .ok_or_else(|| RpcError::InvalidResponse {
+                method: method.to_owned(),
+                message: "missing result".to_owned(),
+            })
     }
 
     fn retryable(error: &RpcError) -> bool {
@@ -388,6 +526,16 @@ pub trait Rpc: Send + Sync {
         Err(RpcError::UnsupportedBatch)
     }
     async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError>;
+    /// One response that may exceed the normal byte limit, up to `byte_cap`. Transports
+    /// without a separate limit treat it as a normal request.
+    async fn request_block_receipts(
+        &self,
+        method: &str,
+        params: Value,
+        _byte_cap: usize,
+    ) -> Result<Value, RpcError> {
+        self.request(method, params).await
+    }
     fn metrics(&self) -> RpcMetrics;
 }
 
@@ -430,7 +578,16 @@ impl Rpc for HttpRpc {
         self.metrics
             .logical_requests
             .fetch_add(count as u64, Ordering::Relaxed);
-        let value = self.complete_request(method, &body).await?;
+        let _permit = self.permits.acquire().await.expect("never closed");
+        let value = self
+            .complete_request(
+                &self.client,
+                method,
+                &body,
+                self.response_byte_cap,
+                FIRST_STALL_TIMEOUT,
+            )
+            .await?;
         let invalid = || RpcError::InvalidResponse {
             method: method.to_owned(),
             message: "invalid batch response envelope or member".to_owned(),
@@ -481,47 +638,37 @@ impl Rpc for HttpRpc {
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
-        self.metrics
-            .logical_requests
-            .fetch_add(1, Ordering::Relaxed);
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let body = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        let _permit = self.permits.acquire().await.expect("never closed");
+        self.call(
+            &self.client,
+            method,
+            params,
+            self.response_byte_cap,
+            FIRST_STALL_TIMEOUT,
+        )
+        .await
+    }
 
-        let mut value = self.complete_request(method, &body).await?;
-
-        if value.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-            return Err(RpcError::InvalidResponse {
-                method: method.to_owned(),
-                message: "jsonrpc is not 2.0".to_owned(),
-            });
-        }
-        if value.get("id").and_then(Value::as_u64) != Some(id) {
-            return Err(RpcError::InvalidResponse {
-                method: method.to_owned(),
-                message: "response id does not match request".to_owned(),
-            });
-        }
-        if let Some(error) = value.get("error") {
-            let code = error.get("code").and_then(Value::as_i64).ok_or_else(|| {
-                RpcError::InvalidResponse {
-                    method: method.to_owned(),
-                    message: "error object lacks integer code".to_owned(),
-                }
-            })?;
-            let message = error
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("unspecified provider error")
-                .to_owned();
-            return Err(RpcError::JsonRpc { code, message });
-        }
-        value
-            .as_object_mut()
-            .and_then(|object| object.remove("result"))
-            .ok_or_else(|| RpcError::InvalidResponse {
-                method: method.to_owned(),
-                message: "missing result".to_owned(),
-            })
+    async fn request_block_receipts(
+        &self,
+        method: &str,
+        params: Value,
+        byte_cap: usize,
+    ) -> Result<Value, RpcError> {
+        // One at a time: a single full block may need gigabytes once parsed.
+        let _permit = self
+            .block_receipts_permit
+            .acquire()
+            .await
+            .expect("never closed");
+        self.call(
+            &self.block_receipts_client,
+            method,
+            params,
+            byte_cap.min(self.block_receipts_byte_cap),
+            BLOCK_RECEIPTS_TIMEOUT,
+        )
+        .await
     }
 
     fn metrics(&self) -> RpcMetrics {
@@ -739,6 +886,12 @@ async fn fetch_block_receipt_logs<R: Rpc + ?Sized>(
         ));
     }
     let block_hash = exact_hex("block hash", &block_object["hash"], 32)?;
+    let byte_cap = hex_quantity("block gasLimit", &block_object["gasLimit"])?
+        .saturating_mul(RECEIPT_BYTES_PER_GAS)
+        .clamp(
+            DEFAULT_RPC_RESPONSE_BYTE_CAP as u64,
+            MAX_BLOCK_RECEIPTS_BYTE_CAP as u64,
+        ) as usize;
     let transaction_values =
         block_object["transactions"]
             .as_array()
@@ -758,7 +911,11 @@ async fn fetch_block_receipt_logs<R: Rpc + ?Sized>(
     }
 
     let receipts_value = rpc
-        .request("eth_getBlockReceipts", json!([format!("0x{block:x}")]))
+        .request_block_receipts(
+            "eth_getBlockReceipts",
+            json!([format!("0x{block:x}")]),
+            byte_cap,
+        )
         .await?;
     let receipts = receipts_value
         .as_array()
@@ -794,6 +951,13 @@ async fn fetch_block_receipt_logs<R: Rpc + ?Sized>(
                 message: "receipt logs is not an array".to_owned(),
             })?;
         for value in values {
+            // Anyone can fill a block with unrelated logs, so skip those before parsing.
+            if !value["address"]
+                .as_str()
+                .is_some_and(|address| address.eq_ignore_ascii_case(&filter.address))
+            {
+                continue;
+            }
             if exact_hex("log blockHash", &value["blockHash"], 32)? != block_hash {
                 return Err(RpcError::InvalidLog(
                     "receipt log block hash mismatch".to_owned(),
@@ -805,7 +969,7 @@ async fn fetch_block_receipt_logs<R: Rpc + ?Sized>(
                     "receipt log position does not match its receipt".to_owned(),
                 ));
             }
-            if log.address == filter.address && log_matches_filter(&log, filter) {
+            if log_matches_filter(&log, filter) {
                 output.push(log);
             }
         }
@@ -813,176 +977,65 @@ async fn fetch_block_receipt_logs<R: Rpc + ?Sized>(
     Ok(output)
 }
 
-fn range_limited(error: &RpcError) -> bool {
-    if matches!(error, RpcError::ResponseTooLarge { .. }) {
-        return true;
-    }
-    let RpcError::JsonRpc { message, .. } = error else {
-        return false;
-    };
+/// HTTP statuses providers use to refuse one specific request.
+const REFUSAL_STATUSES: [u16; 3] = [400, 413, 422];
+
+fn unavailable_message(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     [
-        "block range",
-        "range too large",
-        "range is too large",
-        "range too wide",
-        "range is too wide",
-        "too many results",
-        "result size",
-        "results size",
-        "result set size",
-        "result limit",
-        "results limit",
-        "response size",
-        "response too large",
+        "rate limit",
+        "ratelimit",
+        "too many requests",
+        "timed out",
+        "timeout",
+        "temporarily",
+        "unavailable",
+        "overloaded",
+        "try again",
     ]
     .iter()
     .any(|needle| message.contains(needle))
 }
 
-pub async fn get_logs_chunked<R: Rpc + ?Sized>(
-    rpc: &R,
-    filter: &LogFilter,
-    from_block: u64,
-    to_block: u64,
-    max_range: u64,
-    result_cap: usize,
-) -> Result<(Vec<RpcLog>, LogMetrics), RpcError> {
-    if max_range == 0
-        || max_range > MAX_INITIAL_LOG_RANGE
-        || result_cap == 0
-        || result_cap > MAX_LOG_RESULT_CAP as usize
-    {
-        return Err(RpcError::InvalidLogPolicy);
-    }
-    let filter = canonical_filter(filter)?;
-    if from_block > to_block {
-        return Ok((Vec::new(), LogMetrics::default()));
-    }
-    let started = Instant::now();
-    let mut metrics = LogMetrics::default();
-    let mut output = Vec::new();
-    let mut chunk_start = from_block;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LogFailure {
+    /// The provider answered and will not serve this range: a smaller one may work.
+    Refused,
+    /// No usable answer after every transport retry.
+    Unavailable,
+    /// A smaller range cannot help: bad credentials, malformed or mismatched data.
+    Fatal,
+}
 
-    while chunk_start <= to_block {
-        let chunk_end = chunk_start.saturating_add(max_range - 1).min(to_block);
-        let chunk_started = Instant::now();
-        let transport_attempts_started = rpc.metrics().transport_attempts;
-        let mut chunk_requests = 0u64;
-        let mut chunk_bisections = 0u64;
-        let mut pending = vec![(chunk_start, chunk_end)];
-        while let Some((from, to)) = pending.pop() {
-            if chunk_requests >= MAX_LOG_REQUESTS_PER_CHUNK {
-                return Err(RpcError::LogBudgetExceeded("logical-request"));
-            }
-            let remaining = MAX_LOG_CHUNK_DURATION
-                .checked_sub(chunk_started.elapsed())
-                .ok_or(RpcError::LogBudgetExceeded("deadline"))?;
-            if rpc
-                .metrics()
-                .transport_attempts
-                .saturating_sub(transport_attempts_started)
-                >= MAX_LOG_TRANSPORT_ATTEMPTS_PER_CHUNK
-            {
-                return Err(RpcError::LogBudgetExceeded("transport-attempt"));
-            }
-            chunk_requests += 1;
-            metrics.requests += 1;
-            let fetched = tokio::time::timeout(remaining, fetch_logs(rpc, &filter, from, to))
-                .await
-                .map_err(|_| RpcError::LogBudgetExceeded("deadline"))?;
-            if rpc
-                .metrics()
-                .transport_attempts
-                .saturating_sub(transport_attempts_started)
-                > MAX_LOG_TRANSPORT_ATTEMPTS_PER_CHUNK
-            {
-                return Err(RpcError::LogBudgetExceeded("transport-attempt"));
-            }
-            let logs = match fetched {
-                Ok(logs) => logs,
-                Err(error) => {
-                    metrics.errors += 1;
-                    if range_limited(&error) && from == to {
-                        if chunk_requests.saturating_add(2) > MAX_LOG_REQUESTS_PER_CHUNK {
-                            return Err(RpcError::LogBudgetExceeded("logical-request"));
-                        }
-                        chunk_requests += 2;
-                        metrics.requests += 2;
-                        let remaining = MAX_LOG_CHUNK_DURATION
-                            .checked_sub(chunk_started.elapsed())
-                            .ok_or(RpcError::LogBudgetExceeded("deadline"))?;
-                        let receipt_logs = tokio::time::timeout(
-                            remaining,
-                            fetch_block_receipt_logs(rpc, &filter, from),
-                        )
-                        .await
-                        .map_err(|_| RpcError::LogBudgetExceeded("deadline"))??;
-                        output.extend(receipt_logs);
-                        continue;
-                    }
-                    if range_limited(&error) && from < to {
-                        if chunk_bisections >= MAX_LOG_BISECTIONS_PER_CHUNK {
-                            return Err(RpcError::LogBudgetExceeded("bisection"));
-                        }
-                        chunk_bisections += 1;
-                        metrics.bisections += 1;
-                        let middle = from + (to - from) / 2;
-                        pending.push((middle + 1, to));
-                        pending.push((from, middle));
-                        continue;
-                    }
-                    return Err(error);
-                }
-            };
-            if logs.len() >= result_cap {
-                if from == to {
-                    if chunk_requests.saturating_add(2) > MAX_LOG_REQUESTS_PER_CHUNK {
-                        return Err(RpcError::LogBudgetExceeded("logical-request"));
-                    }
-                    chunk_requests += 2;
-                    metrics.requests += 2;
-                    let remaining = MAX_LOG_CHUNK_DURATION
-                        .checked_sub(chunk_started.elapsed())
-                        .ok_or(RpcError::LogBudgetExceeded("deadline"))?;
-                    let receipt_logs = tokio::time::timeout(
-                        remaining,
-                        fetch_block_receipt_logs(rpc, &filter, from),
-                    )
-                    .await
-                    .map_err(|_| RpcError::LogBudgetExceeded("deadline"))??;
-                    if rpc
-                        .metrics()
-                        .transport_attempts
-                        .saturating_sub(transport_attempts_started)
-                        > MAX_LOG_TRANSPORT_ATTEMPTS_PER_CHUNK
-                    {
-                        return Err(RpcError::LogBudgetExceeded("transport-attempt"));
-                    }
-                    output.extend(receipt_logs);
-                    continue;
-                }
-                if chunk_bisections >= MAX_LOG_BISECTIONS_PER_CHUNK {
-                    return Err(RpcError::LogBudgetExceeded("bisection"));
-                }
-                chunk_bisections += 1;
-                metrics.bisections += 1;
-                let middle = from + (to - from) / 2;
-                pending.push((middle + 1, to));
-                pending.push((from, middle));
-            } else {
-                output.extend(logs);
-            }
+/// Every refusal counts, whatever its wording. Matching known phrases let unknown ones stop
+/// settlement ("query returns too many logs", "request exceeded max allowed range").
+fn classify(error: &RpcError) -> LogFailure {
+    match error {
+        RpcError::ResponseTooLarge { .. } => LogFailure::Refused,
+        RpcError::Transport { .. } => LogFailure::Unavailable,
+        RpcError::HttpStatus { status, .. } if REFUSAL_STATUSES.contains(status) => {
+            LogFailure::Refused
         }
-        if chunk_end == u64::MAX {
-            break;
+        RpcError::HttpStatus { .. } if HttpRpc::retryable(error) => LogFailure::Unavailable,
+        // -32601: the method does not exist, at any range.
+        RpcError::JsonRpc { code: -32601, .. } => LogFailure::Fatal,
+        RpcError::JsonRpc { message, .. } if unavailable_message(message) => {
+            LogFailure::Unavailable
         }
-        chunk_start = chunk_end + 1;
+        RpcError::JsonRpc { .. } => LogFailure::Refused,
+        _ => LogFailure::Fatal,
     }
+}
 
-    sort_and_check_unique(&mut output)?;
-    metrics.elapsed_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
-    Ok((output, metrics))
+/// True only when the provider refuses the width itself, so every later range should be
+/// narrower too. A dense range must not count: one stuffed block would otherwise reduce the
+/// whole history to single-block requests.
+fn refuses_block_width(error: &RpcError) -> bool {
+    let RpcError::JsonRpc { message, .. } = error else {
+        return false;
+    };
+    let message = message.to_ascii_lowercase();
+    message.contains("range") && !message.contains("result") && !message.contains("too many")
 }
 
 fn sort_and_check_unique(output: &mut [RpcLog]) -> Result<(), RpcError> {
@@ -999,145 +1052,112 @@ fn sort_and_check_unique(output: &mut [RpcLog]) -> Result<(), RpcError> {
     Ok(())
 }
 
-/// How a log query splits its block range into `eth_getLogs` requests.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LogRange {
-    /// Fixed chunks of at most this many blocks (see [`get_logs_chunked`]).
-    Chunked(u64),
-    /// Whole range first, narrowed only when the provider refuses (see [`get_logs_adaptive`]).
-    Adaptive,
-}
-
+/// Reads every log matching `filter` in `from_block..=to_block`. The settlement enclave and
+/// the public score API both use this reader.
+///
+/// The span is read in windows of at most `max_range` blocks, several at a time. A refused or
+/// oversized window is halved, and only the failing half is halved again. A single block that
+/// is still refused is read from its complete receipts. When the provider does not answer,
+/// the window is halved at most [`MAX_OUTAGE_HALVINGS`] times before the read fails.
+///
+/// A provider could still drop logs silently. This reader cannot see that, so callers must
+/// check the result against chain state: replayed balances, or the claim-set hash. It has no
+/// overall deadline either: each request is bounded, and callers set their own time limit.
 pub async fn get_logs<R: Rpc + ?Sized>(
     rpc: &R,
     filter: &LogFilter,
     from_block: u64,
     to_block: u64,
-    range: LogRange,
-    result_cap: usize,
+    max_range: u64,
 ) -> Result<(Vec<RpcLog>, LogMetrics), RpcError> {
-    match range {
-        LogRange::Chunked(max_range) => {
-            get_logs_chunked(rpc, filter, from_block, to_block, max_range, result_cap).await
-        }
-        LogRange::Adaptive => {
-            get_logs_adaptive(rpc, filter, from_block, to_block, result_cap).await
-        }
-    }
-}
-
-/// Reads every matching log in `from_block..=to_block`, asking for the whole range in one
-/// request first. Request count then depends on how many logs match, not on how many blocks
-/// have passed, which keeps sparse accounts cheap.
-///
-/// If the provider refuses a range as too wide (see `range_limited`), the window is halved and
-/// the smaller window is reused for the rest of the call, so a provider with a hard limit costs
-/// about `log2(span / limit)` refused requests plus one request per limit-sized piece.
-/// Completeness is unchanged from [`get_logs_chunked`]: a response that reaches `result_cap`
-/// is bisected (the window is not narrowed, since that depends on activity, not width), and a
-/// single block that still reaches it falls back to that block's complete receipts. The same
-/// request, transport-attempt, bisection and duration budgets apply, to the whole call.
-pub async fn get_logs_adaptive<R: Rpc + ?Sized>(
-    rpc: &R,
-    filter: &LogFilter,
-    from_block: u64,
-    to_block: u64,
-    result_cap: usize,
-) -> Result<(Vec<RpcLog>, LogMetrics), RpcError> {
-    if result_cap == 0 || result_cap > MAX_LOG_RESULT_CAP as usize {
+    if max_range == 0 {
         return Err(RpcError::InvalidLogPolicy);
     }
-    let filter = canonical_filter(filter)?;
+    let filter = &canonical_filter(filter)?;
     if from_block > to_block {
         return Ok((Vec::new(), LogMetrics::default()));
     }
     let started = Instant::now();
-    let transport_attempts_started = rpc.metrics().transport_attempts;
-    let transport_attempts_used = || {
-        rpc.metrics()
-            .transport_attempts
-            .saturating_sub(transport_attempts_started)
-    };
+    let width = &AtomicU64::new(max_range);
+    let windows = (0..=(to_block - from_block) / max_range).map(|index| {
+        let from = from_block + index * max_range;
+        (from, from.saturating_add(max_range - 1).min(to_block))
+    });
+    let parts = stream::iter(windows)
+        .map(|(from, to)| read_window(rpc, filter, from, to, width))
+        .buffer_unordered(MAX_CONCURRENT_REQUESTS)
+        .try_collect::<Vec<_>>()
+        .await?;
+    let mut output = Vec::with_capacity(parts.iter().map(|(logs, _)| logs.len()).sum());
     let mut metrics = LogMetrics::default();
-    let mut output = Vec::new();
-    let mut requests = 0u64;
-    let mut bisections = 0u64;
-    // Largest span (to - from) the provider is assumed to accept.
-    let mut window = to_block - from_block;
-    let mut pending = vec![(from_block, to_block)];
+    for (logs, part) in parts {
+        output.extend(logs);
+        metrics.requests += part.requests;
+        metrics.bisections += part.bisections;
+        metrics.errors += part.errors;
+    }
+    sort_and_check_unique(&mut output)?;
+    metrics.elapsed_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+    Ok((output, metrics))
+}
 
-    while let Some((from, to)) = pending.pop() {
-        if to - from > window {
-            let split = from + window;
-            pending.push((split + 1, to));
-            pending.push((from, split));
+async fn read_window<R: Rpc + ?Sized>(
+    rpc: &R,
+    filter: &LogFilter,
+    from_block: u64,
+    to_block: u64,
+    width: &AtomicU64,
+) -> Result<(Vec<RpcLog>, LogMetrics), RpcError> {
+    let mut output = Vec::new();
+    let mut metrics = LogMetrics::default();
+    let mut receipt_blocks = 0u64;
+    // (from, to, halvings already spent on an unresponsive provider)
+    let mut pending = vec![(from_block, to_block, 0u32)];
+    while let Some((from, to, outages)) = pending.pop() {
+        let accepted = width.load(Ordering::Relaxed);
+        if to - from >= accepted {
+            let split = from + (accepted - 1);
+            pending.push((split + 1, to, outages));
+            pending.push((from, split, outages));
             continue;
         }
-        if requests >= MAX_LOG_REQUESTS_PER_CHUNK {
+        if metrics.requests >= MAX_LOG_REQUESTS_PER_WINDOW {
             return Err(RpcError::LogBudgetExceeded("logical-request"));
         }
-        if transport_attempts_used() >= MAX_LOG_TRANSPORT_ATTEMPTS_PER_CHUNK {
-            return Err(RpcError::LogBudgetExceeded("transport-attempt"));
-        }
-        let remaining = MAX_LOG_CHUNK_DURATION
-            .checked_sub(started.elapsed())
-            .ok_or(RpcError::LogBudgetExceeded("deadline"))?;
-        requests += 1;
         metrics.requests += 1;
-        let fetched = tokio::time::timeout(remaining, fetch_logs(rpc, &filter, from, to))
-            .await
-            .map_err(|_| RpcError::LogBudgetExceeded("deadline"))?;
-        if transport_attempts_used() > MAX_LOG_TRANSPORT_ATTEMPTS_PER_CHUNK {
-            return Err(RpcError::LogBudgetExceeded("transport-attempt"));
-        }
-        let narrow = match fetched {
-            Ok(logs) if logs.len() < result_cap => {
+        let error = match fetch_logs(rpc, filter, from, to).await {
+            Ok(logs) => {
                 output.extend(logs);
                 continue;
             }
-            Ok(_) => false,
-            Err(error) if range_limited(&error) => {
-                metrics.errors += 1;
-                true
-            }
-            Err(error) => {
+            Err(error) => error,
+        };
+        metrics.errors += 1;
+        let outages = match classify(&error) {
+            LogFailure::Fatal => return Err(error),
+            LogFailure::Unavailable if from == to || outages >= MAX_OUTAGE_HALVINGS => {
                 return Err(error);
             }
+            LogFailure::Unavailable => outages + 1,
+            LogFailure::Refused => outages,
         };
         if from == to {
-            if requests.saturating_add(2) > MAX_LOG_REQUESTS_PER_CHUNK {
-                return Err(RpcError::LogBudgetExceeded("logical-request"));
+            receipt_blocks += 1;
+            if receipt_blocks > MAX_RECEIPT_BLOCKS_PER_WINDOW {
+                return Err(RpcError::LogBudgetExceeded("block-receipts"));
             }
-            requests += 2;
             metrics.requests += 2;
-            let remaining = MAX_LOG_CHUNK_DURATION
-                .checked_sub(started.elapsed())
-                .ok_or(RpcError::LogBudgetExceeded("deadline"))?;
-            let receipt_logs =
-                tokio::time::timeout(remaining, fetch_block_receipt_logs(rpc, &filter, from))
-                    .await
-                    .map_err(|_| RpcError::LogBudgetExceeded("deadline"))??;
-            if transport_attempts_used() > MAX_LOG_TRANSPORT_ATTEMPTS_PER_CHUNK {
-                return Err(RpcError::LogBudgetExceeded("transport-attempt"));
-            }
-            output.extend(receipt_logs);
+            output.extend(fetch_block_receipt_logs(rpc, filter, from).await?);
             continue;
         }
-        if bisections >= MAX_LOG_BISECTIONS_PER_CHUNK {
-            return Err(RpcError::LogBudgetExceeded("bisection"));
-        }
-        bisections += 1;
         metrics.bisections += 1;
         let middle = from + (to - from) / 2;
-        if narrow {
-            window = window.min(middle - from);
+        if refuses_block_width(&error) {
+            width.fetch_min(middle - from + 1, Ordering::Relaxed);
         }
-        pending.push((middle + 1, to));
-        pending.push((from, middle));
+        pending.push((middle + 1, to, outages));
+        pending.push((from, middle, outages));
     }
-
-    sort_and_check_unique(&mut output)?;
-    metrics.elapsed_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
     Ok((output, metrics))
 }
 

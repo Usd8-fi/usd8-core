@@ -347,7 +347,7 @@ async fn accepted_onchain<R: Rpc + ?Sized>(
     to: u64,
 ) -> Result<()> {
     use serde_json::json;
-    use usd8_settlement::rpc::{LogFilter, get_logs_chunked};
+    use usd8_settlement::rpc::{LogFilter, get_logs};
     let input = &candidate.input;
     let topic = format!(
         "0x{}",
@@ -369,13 +369,12 @@ async fn accepted_onchain<R: Rpc + ?Sized>(
         let end = start
             .saturating_add(usd8_settlement::config::MAX_LOG_RANGE - 1)
             .min(to);
-        let (logs, _) = get_logs_chunked(
+        let (logs, _) = get_logs(
             rpc,
             &filter,
             start,
             end,
             usd8_settlement::config::MAX_LOG_RANGE,
-            usd8_settlement::config::LOG_RESULT_CAP,
         )
         .await?;
         for log in logs {
