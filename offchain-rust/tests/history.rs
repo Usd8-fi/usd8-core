@@ -367,8 +367,9 @@ async fn erc1155_minimum_handles_batch_and_self_transfer() {
                 operator: aa(OTHER),
                 from: aa(USER),
                 to: aa(OTHER),
-                ids: vec![U256::from(1), U256::from(2)],
-                values: vec![U256::from(2), U256::from(99)],
+                // The same id may appear more than once in a batch.
+                ids: vec![U256::from(1), U256::from(2), U256::from(1)],
+                values: vec![U256::from(1), U256::from(99), U256::from(1)],
             },
             11,
             0,
@@ -550,12 +551,20 @@ async fn booster_check_cost_does_not_grow_with_the_number_of_claims() {
                 "holder {index}"
             );
         }
-        assert_eq!(metrics.requests, 1, "{holders} holders");
-        assert_eq!(rpc.log_calls.lock().unwrap().as_slice(), [(11, 50_410)]);
-        // Start and end balances, 64 per batch. This was 206 requests per claim.
+        // One query covers every holder. Its blocks are divided only to limit memory, to
+        // 20 million (holder, block) pairs at a time.
+        let ranges = match holders {
+            500 => vec![(11, 40_010), (40_011, 50_410)],
+            _ => vec![(11, 50_410)],
+        };
+        let queries = ranges.len() as u64;
+        assert_eq!(metrics.requests, queries, "{holders} holders");
+        assert_eq!(*rpc.log_calls.lock().unwrap(), ranges);
+        // Balances at the start and after each range, 64 per batch. This was 206 requests
+        // per claim.
         assert_eq!(
             *rpc.eth_calls.lock().unwrap() as u64,
-            2 * holders.div_ceil(64)
+            (1 + queries) * holders.div_ceil(64)
         );
     }
 }
@@ -728,8 +737,8 @@ async fn hidden_blocks_never_change_the_result() {
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     for round in 0..40 {
         // Spread out, a history has ranges both above and below the 1,000 blocks at which
-        // the reader turns to balances.
-        let (holders, spread) = [(80, 1), (80, 1), (4, 40)][round % 3];
+        // the reader turns to balances. More than 192 holders are read in several groups.
+        let (holders, spread) = [(80, 1), (400, 1), (4, 40)][round % 3];
         let holders = 1 + random(&mut seed, holders);
         let last = (20 + random(&mut seed, 200)) * spread;
         let accounts = (0..holders).map(holder).collect::<BTreeSet<_>>();

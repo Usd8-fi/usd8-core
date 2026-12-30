@@ -1,7 +1,7 @@
 use crate::Address;
 use crate::chain::{
     ChainError, IncidentConfig, RatePoint, ScoredToken, balance_of_at, balances_at,
-    block_by_number, chain_id, erc20_balance_history, erc20_transfers,
+    block_by_number, chain_id, erc20_transfers, visit_erc20_balances,
 };
 use crate::rpc::{LogMetrics, Rpc};
 use hmac::{Hmac, Mac};
@@ -890,44 +890,34 @@ impl<R: Rpc + ?Sized> BulkScoreSource<R> {
             let start =
                 balances_at(rpc.as_ref(), scored.token, &tracked_accounts, scoring_start).await?;
             let mut accounts = start
-                .into_iter()
+                .iter()
                 .map(|(user, balance)| {
                     let account = AccountState {
-                        balance,
+                        balance: balance.clone(),
                         last_block: scoring_start,
                         ..AccountState::default()
                     };
-                    (user, account)
+                    (*user, account)
                 })
                 .collect::<BTreeMap<_, _>>();
-            // One slice at a time, so memory does not grow with the length of the history.
-            let mut slice_start = scoring_start;
-            while slice_start < as_of_block {
-                let slice_end = slice_start.saturating_add(max_range).min(as_of_block);
-                let start = accounts
-                    .iter()
-                    .map(|(user, account)| (*user, account.balance.clone()))
-                    .collect();
-                let mut history = erc20_balance_history(
-                    rpc.as_ref(),
-                    scored.token,
-                    &start,
-                    slice_start,
-                    slice_end,
-                    max_range,
-                )
-                .await?;
-                for (user, account) in &mut accounts {
-                    for (block, balance) in history.balances.remove(user).unwrap_or_default() {
-                        advance_account(account, block, &scored.rates, scored.decimals)
-                            .map_err(core)?;
-                        account.balance = balance;
-                    }
-                }
-                indexed_transfers = indexed_transfers.saturating_add(history.transfers);
-                log_metrics = merge_metrics(log_metrics, history.metrics);
-                slice_start = slice_end;
-            }
+            let (transfers, metrics) = visit_erc20_balances(
+                rpc.as_ref(),
+                scored.token,
+                &start,
+                scoring_start,
+                as_of_block,
+                max_range,
+                |user, block, balance| {
+                    let account = accounts.entry(user).or_default();
+                    advance_account(account, block, &scored.rates, scored.decimals)
+                        .map_err(core)?;
+                    account.balance = balance;
+                    Ok::<_, CheckpointError>(())
+                },
+            )
+            .await?;
+            indexed_transfers = indexed_transfers.saturating_add(transfers);
+            log_metrics = merge_metrics(log_metrics, metrics);
             state.tokens.insert(
                 scored.token,
                 TokenState {

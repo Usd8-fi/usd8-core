@@ -1653,6 +1653,14 @@ const ACCOUNT_FILTERS_AT_ONCE: usize = 8;
 /// second but thousands of balances, and nobody can slow those down by adding logs.
 const BALANCE_READ_RANGE: u64 = 1_000;
 
+/// Most (account, block) pairs whose balances are worked on at once. In the worst case every
+/// pair holds a different balance at about 110 bytes. This keeps the whole program near 3 GB
+/// however many claims are filed and however often their balances move.
+const MAX_PAIRS_IN_MEMORY: usize = 20_000_000;
+/// ERC-20 accounts worked on at once: three log filters, which leaves room for slices of
+/// 100,000 blocks.
+const ACCOUNTS_IN_MEMORY: usize = 3 * ACCOUNTS_PER_READ;
+
 /// What is held: an ERC-20 token, or one id of an ERC-1155 collection.
 #[derive(Clone, Copy)]
 enum Asset<'a> {
@@ -2057,6 +2065,66 @@ async fn read_changes<R: Rpc + ?Sized>(
     })
 }
 
+/// Calls `visit` with every change in [`BalanceHistory`], in chain order for each account.
+/// Works on a limited number of accounts and blocks at a time, each checked against the chain
+/// before it is visited, so memory does not grow with the claims or the length of the history.
+async fn visit_balances<R: Rpc + ?Sized, E: From<ChainError>>(
+    rpc: &R,
+    asset: Asset<'_>,
+    start: &BTreeMap<Address, BigUint>,
+    from_block: u64,
+    to_block: u64,
+    max_range: u64,
+    mut visit: impl FnMut(Address, u64, BigUint) -> Result<(), E>,
+) -> Result<(usize, LogMetrics), E> {
+    let mut transfers = 0usize;
+    let mut metrics = LogMetrics::default();
+    // One booster query covers every account, so only its blocks are divided.
+    let at_once = match asset {
+        Asset::Erc20(_) => ACCOUNTS_IN_MEMORY,
+        Asset::Erc1155(..) => start.len().max(1),
+    };
+    let everyone = start.iter().collect::<Vec<_>>();
+    for group in everyone.chunks(at_once) {
+        let mut balances = group
+            .iter()
+            .map(|(account, balance)| (**account, (*balance).clone()))
+            .collect::<BTreeMap<_, _>>();
+        let blocks = ((MAX_PAIRS_IN_MEMORY / group.len()) as u64).clamp(1, max_range.max(1));
+        let mut from = from_block;
+        while from < to_block {
+            let to = from.saturating_add(blocks).min(to_block);
+            let history = balance_history(rpc, asset, &balances, from, to, max_range).await?;
+            transfers = transfers.saturating_add(history.transfers);
+            metrics = merge_log_metrics(metrics, history.metrics);
+            for (account, changes) in history.balances {
+                if let Some((_, last)) = changes.last() {
+                    balances.insert(account, last.clone());
+                }
+                for (block, balance) in changes {
+                    visit(account, block, balance)?;
+                }
+            }
+            from = to;
+        }
+    }
+    Ok((transfers, metrics))
+}
+
+/// `visit_balances` for an ERC-20 token.
+pub async fn visit_erc20_balances<R: Rpc + ?Sized, E: From<ChainError>>(
+    rpc: &R,
+    token: Address,
+    start: &BTreeMap<Address, BigUint>,
+    from_block: u64,
+    to_block: u64,
+    max_range: u64,
+    visit: impl FnMut(Address, u64, BigUint) -> Result<(), E>,
+) -> Result<(usize, LogMetrics), E> {
+    let asset = Asset::Erc20(token);
+    visit_balances(rpc, asset, start, from_block, to_block, max_range, visit).await
+}
+
 /// End-of-block balances of an ERC-20 token. See [`BalanceHistory`].
 pub async fn erc20_balance_history<R: Rpc + ?Sized>(
     rpc: &R,
@@ -2086,17 +2154,19 @@ async fn minimums_over<R: Rpc + ?Sized>(
     to_block: u64,
     max_range: u64,
 ) -> Result<(BTreeMap<Address, BigUint>, LogMetrics), ChainError> {
-    let mut minimums = asset.balances_at(rpc, accounts, from_block).await?;
-    let history = balance_history(rpc, asset, &minimums, from_block, to_block, max_range).await?;
-    for (account, balances) in history.balances {
-        let lowest = balances.into_iter().map(|(_, balance)| balance).min();
-        if let (Some(lowest), Some(minimum)) = (lowest, minimums.get_mut(&account))
-            && lowest < *minimum
+    let start = asset.balances_at(rpc, accounts, from_block).await?;
+    let mut minimums = start.clone();
+    let lower = |account, _, balance| {
+        if let Some(minimum) = minimums.get_mut(&account)
+            && balance < *minimum
         {
-            *minimum = lowest;
+            *minimum = balance;
         }
-    }
-    Ok((minimums, history.metrics))
+        Ok::<_, ChainError>(())
+    };
+    let (_, metrics) =
+        visit_balances(rpc, asset, &start, from_block, to_block, max_range, lower).await?;
+    Ok((minimums, metrics))
 }
 
 /// Lowest end-of-block balance each account held in `from_block..=to_block`.
