@@ -10,7 +10,8 @@ import tempfile
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[4]
-APPROVED = {"RUSTSEC-2021-0127", "RUSTSEC-2024-0388", "RUSTSEC-2024-0436", "RUSTSEC-2026-0387"}
+APPROVED = {"RUSTSEC-2021-0127", "RUSTSEC-2024-0388", "RUSTSEC-2024-0436", "RUSTSEC-2026-0387",
+            "RUSTSEC-2026-0543"}
 
 
 class AuditExceptions(unittest.TestCase):
@@ -28,13 +29,13 @@ class AuditExceptions(unittest.TestCase):
         self.assertEqual(len(values), len(expected))
 
     def test_config_validation_rejects_additional_policy_and_malformed_lists(self):
-        valid = '[advisories]\nignore = ["RUSTSEC-2021-0127", "RUSTSEC-2024-0388", "RUSTSEC-2024-0436", "RUSTSEC-2026-0387"]\n'
+        valid = '[advisories]\nignore = ["RUSTSEC-2021-0127", "RUSTSEC-2024-0388", "RUSTSEC-2024-0436", "RUSTSEC-2026-0387", "RUSTSEC-2026-0543"]\n'
         bad_configs = (
             valid + '[yanked]\nenabled = false\n',
             valid + '[target]\nos = "macos"\n',
             valid + '[database]\nfetch = false\n',
             valid + 'ignore = []\n',
-            valid.replace('"RUSTSEC-2026-0387"]', '"RUSTSEC-2026-0387", "RUSTSEC-2023-0071"]'),
+            valid.replace('"RUSTSEC-2026-0543"]', '"RUSTSEC-2026-0543", "RUSTSEC-2023-0071"]'),
             valid.replace('"RUSTSEC-2024-0436"', '"RUSTSEC-2024-0388"'),
             valid.replace(', "RUSTSEC', ' "RUSTSEC'),
         )
@@ -105,7 +106,7 @@ class AuditExceptions(unittest.TestCase):
                 '+1.94.1', 'audit', '--deny', 'warnings',
                 '--ignore', 'RUSTSEC-2021-0127',
                 '--ignore', 'RUSTSEC-2024-0388', '--ignore', 'RUSTSEC-2024-0436',
-                '--ignore', 'RUSTSEC-2026-0387',
+                '--ignore', 'RUSTSEC-2026-0387', '--ignore', 'RUSTSEC-2026-0543',
                 '--file', str((ROOT / 'offchain-rust' / graph / 'Cargo.lock').resolve()),
             ])
         self.assertEqual((home / 'audit.toml').read_text(), ambient)
@@ -130,6 +131,9 @@ class AuditExceptions(unittest.TestCase):
                 ("crypto-bigint v0.7.6\nk256 v0.14.0", 0),
                 ("crypto-bigint v0.5.5\nk256 v0.13.4", 1),
                 ("crypto-bigint v0.7.5", 1),
+                ("serde_with v3.21.0", 0),
+                ("serde_with v3.21.0\nchrono v0.4.45", 1),
+                ("chrono v9.0.0", 1),
             ):
                 with self.subTest(tree=tree):
                     env['AUDIT_TEST_TREES'] = json.dumps({"job-api": tree})

@@ -1,5 +1,5 @@
 [advisories]
-# Operator-approved maintenance warnings, plus RUSTSEC-2026-0387 which is
+# Operator-approved maintenance warnings. RUSTSEC-2026-0387 and RUSTSEC-2026-0543 are
 # lockfile-only and guarded by the build-path gate in audit-dependencies.py.
 # See job-api/deploy/DEPENDENCY-AUDIT-EXCEPTIONS.md (relative to offchain-rust).
 ignore = [
@@ -7,4 +7,5 @@ ignore = [
   "RUSTSEC-2024-0388",
   "RUSTSEC-2024-0436",
   "RUSTSEC-2026-0387",
+  "RUSTSEC-2026-0543",
 ]
