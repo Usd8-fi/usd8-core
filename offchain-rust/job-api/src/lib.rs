@@ -391,7 +391,7 @@ pub enum CanonicalRequest {
 }
 
 /// How long a worker may live when `USD8_TEE_MAX_AGE_SECONDS` is unset.
-pub const DEFAULT_JOB_TTL_SECONDS: u64 = 19_800;
+pub const DEFAULT_JOB_TTL_SECONDS: u64 = 21_000;
 
 /// `USD8_TEE_MAX_AGE_SECONDS` for the job API and the janitor. A shorter life than a full
 /// settlement run would terminate the worker while it is still computing.
@@ -1057,6 +1057,11 @@ pub async fn request_upload_link(
     let link: UploadLink = serde_json::from_slice(&response.bytes().await?)?;
     Ok(link.upload_url)
 }
+
+/// Longest time for one HTTP call of the worker.
+pub const PARENT_HTTP_TIMEOUT_SECONDS: u64 = 60;
+/// Pauses between the attempts to store a result.
+pub const STORE_RESULT_WAITS_SECONDS: [u64; 5] = [5, 15, 30, 60, 120];
 
 /// Stores the result. Each attempt uses a new link, and `waits` are the pauses between
 /// attempts, so a short outage does not cost hours of computation.

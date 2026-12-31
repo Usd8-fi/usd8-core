@@ -24,7 +24,8 @@ mod linux {
     use tokio_vsock::{VsockAddr, VsockListener, VsockStream};
     use usd8_tee_job_api::{
         JOB_WIRE_SCHEMA_VERSION, JobPaths, JobWireRequest, KMS_RELAY_AUTHORITY, KMS_RELAY_PORT,
-        MAX_CIPHERTEXT_BYTES, MAX_STORED_REQUEST_BYTES, MAX_WIRE_REQUEST_BYTES, RPC_RELAYS,
+        MAX_CIPHERTEXT_BYTES, MAX_STORED_REQUEST_BYTES, MAX_WIRE_REQUEST_BYTES,
+        PARENT_HTTP_TIMEOUT_SECONDS, RPC_RELAYS, STORE_RESULT_WAITS_SECONDS,
         STORED_REQUEST_SCHEMA_VERSION, StoredRequest, TerminalEnvelope, WorkerCredentials,
         chain_requires_drpc_key, parent_timeout_seconds, read_terminal, request_upload_link,
         store_result, write_frame_async,
@@ -254,7 +255,7 @@ mod linux {
             .await;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(60))
+            .timeout(Duration::from_secs(PARENT_HTTP_TIMEOUT_SECONDS))
             .build()?;
         let terminal = match execute(&config, &client, &sdk).await {
             Ok(terminal) => terminal,
@@ -265,7 +266,7 @@ mod linux {
             &config.upload_link_url,
             &config.upload_token,
             &terminal,
-            &[5, 15, 30, 60, 120].map(Duration::from_secs),
+            &STORE_RESULT_WAITS_SECONDS.map(Duration::from_secs),
         )
         .await
     }

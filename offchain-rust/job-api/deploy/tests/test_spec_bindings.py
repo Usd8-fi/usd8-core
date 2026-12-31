@@ -18,6 +18,7 @@ class SpecBindingsTest(unittest.TestCase):
                    lambdaSecretEnvironmentSha256={}, janitorEnvironment={}, functionUrlAuthType="AWS_IAM")
         paths = security.ReleaseSecurityTest().policy_paths(directory, m)
         configs = {aws[k + "Function"]: {"Timeout": aws[k + "TimeoutSeconds"],
+                   "MemorySize": {"lambda": 2048, "janitor": 256}[k],
                    "CodeSha256": aws[k + "CodeSha256Base64"],
                    "Environment": {"Variables": aws[k + "Environment"]},
                    "Role": "arn:aws:iam::919437049909:role/" + aws[k + "Role"]}
@@ -76,6 +77,10 @@ class SpecBindingsTest(unittest.TestCase):
                     with self.subTest(kind=kind, value=value), self.assertRaisesRegex(SystemExit, "timeout"):
                         V.verify_live(m, paths, "https://fixture.invalid", {})
                 config["Timeout"] = expected
+            for value in (None, 512, 2047):
+                configs[m["aws"]["lambdaFunction"]]["MemorySize"] = value
+                with self.subTest(memory=value), self.assertRaisesRegex(SystemExit, "2048 MB of memory"):
+                    V.verify_live(m, paths, "https://fixture.invalid", {})
 
 
 if __name__ == "__main__":

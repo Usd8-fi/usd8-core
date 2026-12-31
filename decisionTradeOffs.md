@@ -78,3 +78,13 @@ Settlement values an insured token over the 7 days before the reference block, a
 - Neither the contract nor the enclave enforces this. If the rule is missed, claimants get their escrow and bond back, but no payout until the incident is reopened.
 
 **Accepted trade-off:** a newly deployed adapter delays a listing by about 13 days, in exchange for not adding another check to the enclave.
+
+### 9. One settlement can hold about 170,000 claims
+
+All claims of an incident are settled together in one result file of at most 64 MB, which holds about 170,000 claims. The contract does not limit the number of claims.
+
+- Real use is far below this. Someone would have to file that many tiny claims on purpose, which costs gas for each one and locks a bond of 10 USD8 per claim until the incident is over. When an incident is not settled, all bonds and escrows are returned.
+- A limit in the contract was rejected: tiny claims could use it up and lock real claimants out.
+- If it happens, the settlement can be computed outside the enclave and signed by a backup signer, if one was authorized before the incident. Claimants then need another way to get their payout proofs.
+
+**Accepted trade-off:** an attacker willing to pay for it can stop an incident from settling the normal way.

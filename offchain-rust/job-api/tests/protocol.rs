@@ -1,7 +1,9 @@
 use usd8_tee_job_api::{
-    CanonicalOpenRequest, CanonicalRequest, CanonicalSettlementRequest, JobPaths, StoredRequest,
+    CanonicalOpenRequest, CanonicalRequest, CanonicalSettlementRequest, JobPaths,
+    PARENT_HTTP_TIMEOUT_SECONDS, STORE_RESULT_WAITS_SECONDS, StoredRequest,
     canonicalize_open_request, canonicalize_request, derive_job_id, enclave_timeout_seconds,
-    job_ttl_seconds, parent_timeout_seconds, stored_request_is_live, verify_job_request_binding,
+    job_ttl_seconds, parent_timeout_seconds, stored_request_is_live, upload_token,
+    verify_job_request_binding,
 };
 
 const REGISTRY: &str = "0x1111111111111111111111111111111111111111";
@@ -28,11 +30,17 @@ fn request_timeouts_are_kind_specific_and_bounded() {
         .unwrap()
         .parse::<u64>()
         .unwrap();
-    assert!(parent_timeout_seconds(&settlement) < minutes * 60);
+    // Even the slowest start and the slowest upload must end before systemd stops the parent:
+    // four downloads or link requests, two minutes for the enclave to answer, one to start it.
+    let http = PARENT_HTTP_TIMEOUT_SECONDS;
+    let start = 4 * http + 120 + 60;
+    let attempts = STORE_RESULT_WAITS_SECONDS.len() as u64 + 1;
+    let upload = attempts * 2 * http + STORE_RESULT_WAITS_SECONDS.iter().sum::<u64>();
+    assert!(start + parent_timeout_seconds(&settlement) + upload < minutes * 60);
     assert!(minutes * 60 < job_ttl_seconds(None).unwrap());
-    assert_eq!(job_ttl_seconds(None), Ok(19_800));
+    assert_eq!(job_ttl_seconds(None), Ok(21_000));
     assert_eq!(job_ttl_seconds(Some("86400")), Ok(86_400));
-    for bad in ["1800", "19799", "86401", "", "5h"] {
+    for bad in ["1800", "20999", "86401", "", "5h"] {
         assert!(job_ttl_seconds(Some(bad)).is_err(), "{bad}");
     }
 }
@@ -110,6 +118,22 @@ fn job_id_binds_secret_idempotency_key_and_canonical_request() {
             &request
         )
         .is_err()
+    );
+}
+
+/// The same secret makes job ids and upload tokens, so each use needs its own prefix. Both
+/// values were computed outside this program.
+#[test]
+fn job_ids_and_upload_tokens_use_the_secret_with_different_prefixes() {
+    let secret = b"a sufficiently long deployment secret";
+    let request = canonicalize_request(br#"{"incidentId":"7"}"#, 1, REGISTRY).unwrap();
+    assert_eq!(
+        derive_job_id(secret, "request-123", &request).unwrap(),
+        "90b10f4cab9cd8db7dabb0d6bb5b48b246bc3611a02aea283520048f50c7e54b"
+    );
+    assert_eq!(
+        upload_token(secret, &"ab".repeat(32)).unwrap(),
+        "4e7ca884dba32b0699a1b291067dcf48849236a50f7df7063cc2de735f55427f"
     );
 }
 

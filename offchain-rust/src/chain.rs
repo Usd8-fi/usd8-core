@@ -2068,6 +2068,8 @@ async fn read_changes<R: Rpc + ?Sized>(
 /// Calls `visit` with every change in [`BalanceHistory`], in chain order for each account.
 /// Works on a limited number of accounts and blocks at a time, each checked against the chain
 /// before it is visited, so memory does not grow with the claims or the length of the history.
+/// The returned number of transfers is only a statistic: a transfer between accounts of two
+/// different groups is counted in both.
 async fn visit_balances<R: Rpc + ?Sized, E: From<ChainError>>(
     rpc: &R,
     asset: Asset<'_>,

@@ -250,7 +250,7 @@ PRECHECK_DRPC_KEY_PARAMETER = re.compile(r"/usd8/[a-z0-9-]+(?:/[a-z0-9-]+){1,4}"
 
 def valid_worker_age(value):
     """Same bounds as `job_ttl_seconds` in job-api/src/lib.rs."""
-    return re.fullmatch(r"[1-9][0-9]{0,5}", str(value)) is not None and 19_800 <= int(value) <= 86_400
+    return re.fullmatch(r"[1-9][0-9]{0,5}", str(value)) is not None and 21_000 <= int(value) <= 86_400
 
 
 def verify_job_environment_schema(environment: Any) -> None:
@@ -922,6 +922,9 @@ def verify_live(
             fail(f"live {function} code hash differs from manifest")
         if type(config.get("Timeout")) is not int or config["Timeout"] != aws[artifact + "TimeoutSeconds"]:
             fail(f"live {function} hard timeout differs from approved release")
+        # The job API checks a whole result in memory, up to 64 MiB of JSON.
+        if artifact == "lambda" and not (type(config.get("MemorySize")) is int and config["MemorySize"] >= 2_048):
+            fail(f"live {function} needs at least 2048 MB of memory")
         expected_environment = aws["lambdaEnvironment" if artifact == "lambda" else "janitorEnvironment"]
         actual_environment = config.get("Environment", {}).get("Variables", {})
         secret_commitments = aws["lambdaSecretEnvironmentSha256"] if artifact == "lambda" else {}
