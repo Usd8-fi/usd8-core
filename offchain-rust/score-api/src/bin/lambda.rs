@@ -147,6 +147,16 @@ fn default_primary_rpc_timeout_ms() -> u64 {
     8_000
 }
 impl WorkPolicy {
+    /// The short limit exists to leave time for the fallback; without one it would only cut a
+    /// slow answer off.
+    fn primary_timeout_ms(&self, has_fallback: bool) -> u64 {
+        if has_fallback {
+            self.primary_rpc_timeout_ms.min(self.calculation_timeout_ms)
+        } else {
+            self.calculation_timeout_ms
+        }
+    }
+
     fn from_json(raw: Option<&str>) -> Result<Self, Error> {
         let policy: Self = match raw {
             Some(raw) => serde_json::from_str(raw)?,
@@ -1132,8 +1142,7 @@ async fn calculate_inner(
     // The primary's share never exceeds the overall calculation deadline.
     let primary_ms = app
         .work_policy
-        .primary_rpc_timeout_ms
-        .min(app.work_policy.calculation_timeout_ms);
+        .primary_timeout_ms(network.fallback_rpc.is_some());
     let primary = if stored.is_none() && network.fallback_rpc.is_some() {
         // A first score reads the whole history, and the free primary serves 1,500 blocks per
         // request. Trying it first only spends its share of the deadline.
@@ -1632,6 +1641,19 @@ mod tests {
             .unwrap();
         assert!(matches!(legacy, ScoreRequest::Legacy { .. }));
         assert!(score_request_from_path(&format!("/score/11155111/{account}/extra")).is_none());
+    }
+
+    #[test]
+    fn the_primary_gets_the_whole_deadline_only_without_a_fallback() {
+        let mut policy = super::WorkPolicy {
+            calculation_timeout_ms: 25_000,
+            primary_rpc_timeout_ms: 4_000,
+            ..Default::default()
+        };
+        assert_eq!(policy.primary_timeout_ms(true), 4_000);
+        assert_eq!(policy.primary_timeout_ms(false), 25_000);
+        policy.primary_rpc_timeout_ms = 30_000;
+        assert_eq!(policy.primary_timeout_ms(true), 25_000);
     }
 
     #[test]
