@@ -118,7 +118,7 @@ struct ScoreNetworkConfig {
     name: String,
     registry: String,
     rpc_url: String,
-    /// Optional paid endpoint, used only after the primary RPC fails or stalls.
+    /// Optional paid endpoint. Scores use it first; pool history only after `rpc_url` fails.
     #[serde(default)]
     fallback_rpc_url: Option<String>,
 }
@@ -138,8 +138,7 @@ struct WorkPolicy {
     failure_cooldown_seconds: u64,
     budget_window_seconds: u64,
     budget_max_attempts: u64,
-    /// Share of the calculation deadline given to the primary RPC before the
-    /// fallback (if configured) takes over for the remaining time.
+    /// Share of the calculation deadline kept for the free RPC when a paid one is configured.
     #[serde(default = "default_primary_rpc_timeout_ms")]
     primary_rpc_timeout_ms: u64,
 }
@@ -147,14 +146,14 @@ fn default_primary_rpc_timeout_ms() -> u64 {
     8_000
 }
 impl WorkPolicy {
-    /// The short limit exists to leave time for the fallback; without one it would only cut a
-    /// slow answer off.
-    fn primary_timeout_ms(&self, has_fallback: bool) -> u64 {
-        if has_fallback {
-            self.primary_rpc_timeout_ms.min(self.calculation_timeout_ms)
-        } else {
-            self.calculation_timeout_ms
-        }
+    /// How long a score may take on the paid RPC before the free one gets the rest.
+    fn paid_rpc_timeout(&self) -> std::time::Duration {
+        let total = self.calculation_timeout_ms;
+        std::time::Duration::from_millis(
+            total
+                .saturating_sub(self.primary_rpc_timeout_ms)
+                .max(total / 2),
+        )
     }
 
     fn from_json(raw: Option<&str>) -> Result<Self, Error> {
@@ -1054,6 +1053,21 @@ async fn compute_with_rpc(
     }
 }
 
+/// The answer from `paid`, or from `free` if `paid` fails or takes longer than `limit`.
+async fn paid_then_free<T>(
+    limit: std::time::Duration,
+    paid: impl Future<Output = Result<T, Error>>,
+    free: impl Future<Output = Result<T, Error>>,
+) -> Result<(T, &'static str), Error> {
+    let error = match tokio::time::timeout(limit, paid).await {
+        Ok(Ok(value)) => return Ok((value, "paid")),
+        Ok(Err(error)) => error,
+        Err(_) => "deadline exceeded".into(),
+    };
+    eprintln!("score paid RPC failed, trying the free one: {error}");
+    Ok((free.await?, "free"))
+}
+
 /// Leaves room inside the Lambda timeout after a calculation used its whole deadline.
 const STALE_LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -1138,51 +1152,20 @@ async fn calculate_inner(
         return deferred_score(stored.as_ref(), "work-throttled");
     }
     // All historical RPC, including reference lookup and fallback replay, is after admission.
-    // Free primary first; the paid fallback only runs if the primary errors or stalls.
-    // The primary's share never exceeds the overall calculation deadline.
-    let primary_ms = app
-        .work_policy
-        .primary_timeout_ms(network.fallback_rpc.is_some());
-    let primary = if stored.is_none() && network.fallback_rpc.is_some() {
-        // A first score reads the whole history, and the free primary serves 1,500 blocks per
-        // request. Trying it first only spends its share of the deadline.
-        Err("first score needs the full history".into())
-    } else {
-        tokio::time::timeout(
-            std::time::Duration::from_millis(primary_ms),
-            compute_with_rpc(
-                &network.rpc,
-                network,
-                account,
-                epoch,
-                force_refresh,
-                stored.as_ref(),
-            ),
-        )
-        .await
-        .unwrap_or_else(|_| Err("primary RPC deadline exceeded".into()))
-    };
-    let (outcome, source) = match (primary, network.fallback_rpc.as_ref()) {
-        (Ok(outcome), _) => (outcome, "primary"),
-        (Err(primary_error), Some(fallback)) => {
-            eprintln!(
-                "score rpc fallback for chain {} account {account}: primary failed: {primary_error}",
-                network.score.chain_id,
-            );
-            (
-                compute_with_rpc(
-                    fallback,
-                    network,
-                    account,
-                    epoch,
-                    force_refresh,
-                    stored.as_ref(),
-                )
-                .await?,
-                "fallback",
+    // Paid RPC first: the free ones refuse or stall on the log ranges a score needs, so asking
+    // them first only made the visitor wait.
+    let compute =
+        |rpc| compute_with_rpc(rpc, network, account, epoch, force_refresh, stored.as_ref());
+    let (outcome, source) = match network.fallback_rpc.as_ref() {
+        Some(paid) => {
+            paid_then_free(
+                app.work_policy.paid_rpc_timeout(),
+                compute(paid),
+                compute(&network.rpc),
             )
+            .await?
         }
-        (Err(primary_error), None) => return Err(primary_error),
+        None => (compute(&network.rpc).await?, "free"),
     };
     let Some((snapshot, checkpoint)) = outcome else {
         return deferred_score(stored.as_ref(), "updating");
@@ -1644,16 +1627,33 @@ mod tests {
     }
 
     #[test]
-    fn the_primary_gets_the_whole_deadline_only_without_a_fallback() {
+    fn the_paid_rpc_leaves_time_for_the_free_one() {
         let mut policy = super::WorkPolicy {
             calculation_timeout_ms: 25_000,
             primary_rpc_timeout_ms: 4_000,
             ..Default::default()
         };
-        assert_eq!(policy.primary_timeout_ms(true), 4_000);
-        assert_eq!(policy.primary_timeout_ms(false), 25_000);
-        policy.primary_rpc_timeout_ms = 30_000;
-        assert_eq!(policy.primary_timeout_ms(true), 25_000);
+        assert_eq!(policy.paid_rpc_timeout().as_millis(), 21_000);
+        policy.primary_rpc_timeout_ms = 25_000;
+        assert_eq!(policy.paid_rpc_timeout().as_millis(), 12_500);
+    }
+
+    #[tokio::test]
+    async fn the_free_rpc_is_asked_only_when_the_paid_one_fails_or_stalls() {
+        let limit = std::time::Duration::from_millis(20);
+        let unused = async { panic!("the free RPC was asked") };
+        let answer = super::paid_then_free(limit, async { Ok(1) }, unused).await;
+        assert_eq!(answer.unwrap(), (1, "paid"));
+
+        let answer = super::paid_then_free(limit, async { Err("down".into()) }, async { Ok(2) });
+        assert_eq!(answer.await.unwrap(), (2, "free"));
+
+        let answer = super::paid_then_free(limit, std::future::pending(), async { Ok(3) });
+        assert_eq!(answer.await.unwrap(), (3, "free"));
+
+        let failed = async { Err::<u8, _>("free down".into()) };
+        let answer = super::paid_then_free(limit, async { Err("down".into()) }, failed).await;
+        assert_eq!(answer.unwrap_err().to_string(), "free down");
     }
 
     #[test]
